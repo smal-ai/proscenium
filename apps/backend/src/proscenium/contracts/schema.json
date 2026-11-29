@@ -29,6 +29,7 @@
         "profile_id": {"$ref": "#/$defs/Id"},
         "name": {"type": "string", "minLength": 1, "maxLength": 120},
         "lead_model_id": {"type": "string", "minLength": 1, "maxLength": 120},
+        "grip_model_id": {"$ref": "#/$defs/NullableModelId"},
         "worker_model_ids": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "string", "minLength": 1, "maxLength": 120}}
       }
     },
@@ -45,6 +46,7 @@
     },
     "Id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
     "NullableId": {"anyOf": [{"$ref": "#/$defs/Id"}, {"type": "null"}]},
+    "NullableModelId": {"type": ["string", "null"], "minLength": 1, "maxLength": 120},
     "Sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "Commit": {"type": "string", "pattern": "^([a-f0-9]{40}|[a-f0-9]{64})$"},
     "RelativePath": {"type": "string", "minLength": 1, "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)(?!.*/$)[^\\\\\\u0000:]+$"},
@@ -621,7 +623,7 @@
       "type": "object", "additionalProperties": false, "required": ["schema_version", "revision", "generation_attempt_limit", "profiles", "services"],
       "properties": {
         "schema_version": {"const": "1.0"}, "revision": {"$ref": "#/$defs/Revision"}, "generation_attempt_limit": {"type": "integer", "minimum": 1},
-        "profiles": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["profile_id", "name", "lead_model_id", "worker_model_ids", "scope_status"], "properties": {"profile_id": {"$ref": "#/$defs/Id"}, "name": {"type": "string"}, "lead_model_id": {"type": ["string", "null"]}, "worker_model_ids": {"type": "array", "items": {"type": "string"}}, "scope_status": {"enum": ["project_scoped", "unavailable"]}}}},
+        "profiles": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["profile_id", "name", "lead_model_id", "worker_model_ids", "scope_status"], "properties": {"profile_id": {"$ref": "#/$defs/Id"}, "name": {"type": "string"}, "lead_model_id": {"type": ["string", "null"]}, "grip_model_id": {"$ref": "#/$defs/NullableModelId"}, "worker_model_ids": {"type": "array", "items": {"type": "string"}}, "scope_status": {"enum": ["project_scoped", "unavailable"]}}}},
         "services": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["provider_id", "endpoint", "capabilities", "model_id", "available"], "properties": {"provider_id": {"$ref": "#/$defs/Id"}, "endpoint": {"type": "string", "format": "uri"}, "capabilities": {"type": "array", "items": {"enum": ["vlm", "image", "image_to_3d", "audio", "video"]}}, "model_id": {"type": ["string", "null"]}, "available": {"type": ["boolean", "null"]}}}}
       }
     },
@@ -799,6 +801,93 @@
     "Subscription": {
       "type": "object", "additionalProperties": false, "required": ["schema_version", "type", "project_id", "after_sequence"],
       "properties": {"schema_version": {"const": "1.0"}, "type": {"const": "subscribe"}, "project_id": {"$ref": "#/$defs/Id"}, "after_sequence": {"type": "integer", "minimum": 0}}
+    },
+    "GripRequestSubmit": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "request_id", "text"],
+      "properties": {"schema_version": {"const": "1.0"}, "request_id": {"$ref": "#/$defs/Id"}, "text": {"type": "string", "minLength": 1}, "profile_id": {"$ref": "#/$defs/NullableId"}}
+    },
+    "GripStopCommand": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "operation_id", "target_work_id"],
+      "properties": {"schema_version": {"const": "1.0"}, "operation_id": {"$ref": "#/$defs/Id"}, "target_work_id": {"$ref": "#/$defs/Id"}, "reason": {"type": "string", "maxLength": 2000}}
+    },
+    "GripResetCommand": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "operation_id", "expected_revision"],
+      "properties": {"schema_version": {"const": "1.0"}, "operation_id": {"$ref": "#/$defs/Id"}, "expected_revision": {"$ref": "#/$defs/Revision"}}
+    },
+    "GripRequestReceipt": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "request_id", "state", "work_id", "native_message_id", "state_revision", "replayed", "detail_code"],
+      "properties": {"schema_version": {"const": "1.0"}, "request_id": {"$ref": "#/$defs/Id"}, "state": {"enum": ["accepted", "dispatching", "acknowledged", "completed", "failed", "cancelled", "outcome_uncertain"]}, "work_id": {"$ref": "#/$defs/NullableId"}, "native_message_id": {"type": ["string", "null"]}, "state_revision": {"$ref": "#/$defs/Revision"}, "replayed": {"type": "boolean"}, "detail_code": {"type": ["string", "null"]}}
+    },
+    "GripRequestRecord": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "request_id", "submission", "receipt", "accepted_at", "effective_profile_id", "effective_model_id"],
+      "properties": {"schema_version": {"const": "1.0"}, "request_id": {"$ref": "#/$defs/Id"}, "submission": {"$ref": "#/$defs/GripRequestSubmit"}, "receipt": {"$ref": "#/$defs/GripRequestReceipt"}, "accepted_at": {"$ref": "#/$defs/Timestamp"}, "effective_profile_id": {"$ref": "#/$defs/NullableId"}, "effective_model_id": {"type": "string", "minLength": 1, "maxLength": 120}}
+    },
+    "GripRequestPage": {"allOf": [{"$ref": "#/$defs/RecordPage"}, {"properties": {"items": {"type": "array", "items": {"$ref": "#/$defs/GripRequestRecord"}}}}]},
+    "GripWorkRecord": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "work_id", "originating_request_id", "state", "state_revision", "native_session_id", "model_id"],
+      "properties": {"schema_version": {"const": "1.0"}, "work_id": {"$ref": "#/$defs/Id"}, "originating_request_id": {"$ref": "#/$defs/Id"}, "state": {"enum": ["pending", "running", "awaiting_user", "completed", "failed", "stop_requested", "stopped", "outcome_uncertain"]}, "state_revision": {"$ref": "#/$defs/Revision"}, "native_session_id": {"type": ["string", "null"]}, "model_id": {"type": ["string", "null"]}}
+    },
+    "GripDecision": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "decision_id", "work_id", "kind", "state", "state_revision", "fingerprint", "prompt", "options", "invocation_id", "native_decision_id", "response", "resolved_by"],
+      "properties": {
+        "schema_version": {"const": "1.0"}, "decision_id": {"$ref": "#/$defs/Id"}, "work_id": {"$ref": "#/$defs/Id"}, "kind": {"enum": ["permission", "user_input"]}, "state": {"enum": ["pending", "answered", "declined", "cancelled", "expired"]}, "state_revision": {"$ref": "#/$defs/Revision"}, "fingerprint": {"$ref": "#/$defs/Sha256"}, "prompt": {"type": "string", "minLength": 1}, "options": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string"}, "tool_name": {"type": "string"}, "command_text": {"type": "string"}, "target_paths": {"type": "array", "items": {"type": "string", "minLength": 1}}, "warning": {"type": "string"},
+        "invocation_id": {"$ref": "#/$defs/NullableId"}, "native_decision_id": {"type": ["string", "null"]}, "response": {"anyOf": [{"$ref": "#/$defs/GripDecisionAnswer"}, {"type": "null"}]}, "resolved_by": {"anyOf": [{"$ref": "#/$defs/Actor"}, {"type": "null"}]}
+      },
+      "allOf": [{
+        "if": {"properties": {"kind": {"const": "permission"}}, "required": ["kind"]},
+        "then": {
+          "required": ["invocation_id", "tool_name", "command_text", "target_paths"],
+          "properties": {"invocation_id": {"$ref": "#/$defs/Id"}, "tool_name": {"type": "string", "minLength": 1}, "command_text": {"type": "string", "minLength": 1}, "target_paths": {"type": "array"}},
+          "anyOf": [
+            {"required": ["target_paths"], "properties": {"target_paths": {"minItems": 1}}},
+            {"required": ["summary"], "properties": {"summary": {"type": "string", "minLength": 1}}}
+          ]
+        }
+      }]
+    },
+    "GripDecisionAnswer": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "operation_id", "decision_id", "expected_revision", "fingerprint", "action", "text"],
+      "properties": {"schema_version": {"const": "1.0"}, "operation_id": {"$ref": "#/$defs/Id"}, "decision_id": {"$ref": "#/$defs/Id"}, "expected_revision": {"$ref": "#/$defs/Revision"}, "fingerprint": {"$ref": "#/$defs/Sha256"}, "action": {"enum": ["approve_once", "decline", "answer"]}, "text": {"type": ["string", "null"]}},
+      "allOf": [
+        {"if": {"properties": {"action": {"const": "answer"}}, "required": ["action"]}, "then": {"properties": {"text": {"type": "string", "minLength": 1}}}},
+        {"if": {"properties": {"action": {"enum": ["approve_once", "decline"]}}, "required": ["action"]}, "then": {"properties": {"text": {"type": "null"}}}}
+      ]
+    },
+    "GripSessionResetData": {
+      "type": "object", "additionalProperties": false, "required": ["session_revision"],
+      "properties": {"session_revision": {"$ref": "#/$defs/Revision"}}
+    },
+    "GripEvent": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "sequence", "occurred_at", "event_type", "request_id", "work_id", "actor", "native_session_id", "native_event_id", "payload"],
+      "properties": {"schema_version": {"const": "1.0"}, "sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}, "occurred_at": {"$ref": "#/$defs/Timestamp"}, "event_type": {"enum": ["work.state_changed", "request.accepted", "request.state_changed", "assistant.delta", "assistant.completed", "tool.started", "tool.completed", "decision.requested", "decision.resolved", "session.reset"]}, "request_id": {"$ref": "#/$defs/NullableId"}, "work_id": {"$ref": "#/$defs/NullableId"}, "actor": {"$ref": "#/$defs/Actor"}, "native_session_id": {"type": ["string", "null"]}, "native_event_id": {"type": ["string", "null"]}, "payload": {"type": "object"}},
+      "allOf": [
+        {"if": {"properties": {"event_type": {"const": "work.state_changed"}}}, "then": {"properties": {"payload": {"$ref": "#/$defs/GripWorkRecord"}}}},
+        {"if": {"properties": {"event_type": {"enum": ["request.accepted", "request.state_changed"]}}}, "then": {"properties": {"payload": {"$ref": "#/$defs/GripRequestRecord"}}}},
+        {"if": {"properties": {"event_type": {"enum": ["assistant.delta", "assistant.completed"]}}}, "then": {"properties": {"payload": {"$ref": "#/$defs/ConversationEventData"}}}},
+        {"if": {"properties": {"event_type": {"enum": ["tool.started", "tool.completed"]}}}, "then": {"properties": {"payload": {"$ref": "#/$defs/ActivityEventData"}}}},
+        {"if": {"properties": {"event_type": {"enum": ["decision.requested", "decision.resolved"]}}}, "then": {"properties": {"payload": {"$ref": "#/$defs/GripDecision"}}}},
+        {"if": {"properties": {"event_type": {"const": "session.reset"}}}, "then": {"properties": {"payload": {"$ref": "#/$defs/GripSessionResetData"}}}}
+      ]
+    },
+    "GripEventPage": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "events", "next_after", "last_available"],
+      "properties": {"schema_version": {"const": "1.0"}, "events": {"type": "array", "items": {"$ref": "#/$defs/GripEvent"}}, "next_after": {"type": "integer", "minimum": 0}, "last_available": {"type": "integer", "minimum": 0}}
+    },
+    "GripSubscription": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "after_sequence"],
+      "properties": {"schema_version": {"const": "1.0"}, "after_sequence": {"type": "integer", "minimum": 0}}
+    },
+    "GripSocketControl": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["schema_version", "type", "earliest_sequence", "last_sequence"], "properties": {"schema_version": {"const": "1.0"}, "type": {"const": "welcome"}, "earliest_sequence": {"type": "integer", "minimum": 0}, "last_sequence": {"type": "integer", "minimum": 0}}},
+        {"type": "object", "additionalProperties": false, "required": ["schema_version", "type", "through_sequence"], "properties": {"schema_version": {"const": "1.0"}, "type": {"const": "caught_up"}, "through_sequence": {"type": "integer", "minimum": 0}}},
+        {"type": "object", "additionalProperties": false, "required": ["schema_version", "type", "reason"], "properties": {"schema_version": {"const": "1.0"}, "type": {"const": "resync_required"}, "reason": {"const": "cursor_expired"}}}
+      ]
+    },
+    "GripSnapshot": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "event_sequence", "session_start_sequence", "session_revision", "native_session_id", "effective_model_id", "active_work", "pending_decisions", "fenced", "fence_reason"],
+      "properties": {"schema_version": {"const": "1.0"}, "event_sequence": {"type": "integer", "minimum": 0}, "session_start_sequence": {"type": "integer", "minimum": 0}, "session_revision": {"$ref": "#/$defs/Revision"}, "native_session_id": {"type": ["string", "null"]}, "effective_model_id": {"type": ["string", "null"]}, "active_work": {"anyOf": [{"$ref": "#/$defs/GripWorkRecord"}, {"type": "null"}]}, "pending_decisions": {"type": "array", "items": {"$ref": "#/$defs/GripDecision"}}, "fenced": {"type": "boolean"}, "fence_reason": {"type": ["string", "null"]}}
     },
     "OwnerBootstrap": {
       "type": "object", "additionalProperties": false, "required": ["schema_version", "operation_id", "pairing_code", "client_nonce"],

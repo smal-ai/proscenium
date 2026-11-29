@@ -7,6 +7,32 @@
 Run `make generate` after an authorised change and `make check-generated` to verify
 the backend/frontend bindings. Wire `schema_version` remains `1.0`.
 
+## Grip
+
+- Grip adds a separate owner-only `/api/v1/grip` surface: snapshot, request submission
+  and history, Stop, Reset, decision answers, event replay and `/events/ws`.
+  The existing owner write headers apply. A command receipt is not proof of a
+  native outcome. Neither tool nor worker capabilities authorise these operations.
+- Hydrate the active conversation from request history and ordered `GripEventPage`
+  replay after `GripSnapshot.session_start_sequence` through `event_sequence`.
+  Fresh session advances the start sequence to its `session.reset` event without
+  deleting history. Subscribe after the last applied sequence using `GripSubscription`.
+  On `resync_required`, a journal gap or HTTP `410 cursor_expired` (cursor above the
+  journal watermark), discard local event state and rehydrate from a fresh snapshot.
+  Grip envelopes work without a project ID or an active project.
+- `GripRequestRecord.effective_model_id` preserves the non-empty model ID frozen at
+  admission in both history pages and request events, even after profile changes.
+- `GripDecision` and `GripDecisionAnswer` bind one approval to an exact invocation,
+  revision and fingerprint. Permission cards require a tool, exact command or diff,
+  and a `target_paths` array. If the array is empty, the card requires a non-empty
+  summary identifying affected resources. `answer` requires non-empty text.
+  `approve_once` and `decline` require null text.
+  The [owner policy](../owner-policy.md#7-machine-scoped-grip-operator) sets hard
+  denials that an approval cannot override.
+- `AuthoringProfileUpsert` and `ConfigurationView.profiles[]` optionally carry
+  nullable `grip_model_id`. Existing payloads and profiles remain valid as written.
+  See the [Grip design](../design/grip-agent.md) for model selection and isolation.
+
 ## Compatible UAT extensions
 
 - `setPreviewOrder` (`set_preview_order`) accepts an idempotent `PreviewOrderUpdate`

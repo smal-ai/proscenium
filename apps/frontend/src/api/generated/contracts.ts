@@ -124,6 +124,7 @@ export type AuthoredDocumentValidationRequest = {
 export type AuthoredDocumentValidationRequest1 = {
   [k: string]: unknown;
 };
+export type NullableModelId = string | null;
 export type CapabilityStatus = "ready" | "configured" | "unavailable" | "untested" | "ambiguous";
 export type CheckpointReceipt = {
   [k: string]: unknown;
@@ -227,6 +228,83 @@ export type FindingPage = RecordPage & {
 export type FramePage = RecordPage & {
   items?: FrameReceipt[];
 };
+export type GripDecision = {
+  [k: string]: unknown;
+} & {
+  schema_version: "1.0";
+  decision_id: Id;
+  work_id: Id;
+  kind: "permission" | "user_input";
+  state: "pending" | "answered" | "declined" | "cancelled" | "expired";
+  state_revision: Revision;
+  fingerprint: Sha256;
+  prompt: string;
+  options: string[];
+  summary?: string;
+  tool_name?: string;
+  command_text?: string;
+  target_paths?: string[];
+  warning?: string;
+  invocation_id: NullableId;
+  native_decision_id: string | null;
+  response: GripDecisionAnswer | null;
+  resolved_by: Actor | null;
+};
+export type GripDecisionAnswer = {
+  [k: string]: unknown;
+} & {
+  schema_version: "1.0";
+  operation_id: Id;
+  decision_id: Id;
+  expected_revision: Revision;
+  fingerprint: Sha256;
+  action: "approve_once" | "decline" | "answer";
+  text: string | null;
+};
+export type GripEvent = {
+  [k: string]: unknown;
+} & {
+  schema_version: "1.0";
+  sequence: number;
+  occurred_at: Timestamp;
+  event_type:
+    | "work.state_changed"
+    | "request.accepted"
+    | "request.state_changed"
+    | "assistant.delta"
+    | "assistant.completed"
+    | "tool.started"
+    | "tool.completed"
+    | "decision.requested"
+    | "decision.resolved"
+    | "session.reset";
+  request_id: NullableId;
+  work_id: NullableId;
+  actor: Actor;
+  native_session_id: string | null;
+  native_event_id: string | null;
+  payload: {};
+};
+export type GripRequestPage = RecordPage & {
+  items?: GripRequestRecord[];
+};
+export type GripSocketControl =
+  | {
+      schema_version: "1.0";
+      type: "welcome";
+      earliest_sequence: number;
+      last_sequence: number;
+    }
+  | {
+      schema_version: "1.0";
+      type: "caught_up";
+      through_sequence: number;
+    }
+  | {
+      schema_version: "1.0";
+      type: "resync_required";
+      reason: "cursor_expired";
+    };
 export type ItemPage = RecordPage & {
   items?: ItemRecord[];
 };
@@ -688,6 +766,21 @@ export interface ContractDefinitions {
   FrameTarget: FrameTarget;
   GenerationSubmit: GenerationSubmit;
   GitFile: GitFile;
+  GripDecision: GripDecision;
+  GripDecisionAnswer: GripDecisionAnswer;
+  GripEvent: GripEvent;
+  GripEventPage: GripEventPage;
+  GripRequestPage: GripRequestPage;
+  GripRequestReceipt: GripRequestReceipt;
+  GripRequestRecord: GripRequestRecord;
+  GripRequestSubmit: GripRequestSubmit;
+  GripResetCommand: GripResetCommand;
+  GripSessionResetData: GripSessionResetData;
+  GripSnapshot: GripSnapshot;
+  GripSocketControl: GripSocketControl;
+  GripStopCommand: GripStopCommand;
+  GripSubscription: GripSubscription;
+  GripWorkRecord: GripWorkRecord;
   Id: Id;
   ImageGenerationPrepare: ImageGenerationPrepare;
   ImageGenerationPrepared: ImageGenerationPrepared;
@@ -709,6 +802,7 @@ export interface ContractDefinitions {
   MessageSubmit: MessageSubmit;
   NativeAgentActivity: NativeAgentActivity;
   NullableId: NullableId;
+  NullableModelId: NullableModelId;
   ObjectSelection: ObjectSelection;
   OwnerBootstrap: OwnerBootstrap;
   OwnerSession: OwnerSession;
@@ -1061,6 +1155,7 @@ export interface AuthoringProfileUpsert {
   profile_id: Id;
   name: string;
   lead_model_id: string;
+  grip_model_id?: NullableModelId;
   /**
    * @minItems 1
    * @maxItems 2
@@ -1163,6 +1258,7 @@ export interface ConfigurationView {
     profile_id: Id;
     name: string;
     lead_model_id: string | null;
+    grip_model_id?: NullableModelId;
     worker_model_ids: string[];
     scope_status: "project_scoped" | "unavailable";
   }[];
@@ -1348,6 +1444,84 @@ export interface FrameReceipt {
   sha256: Sha256;
   dimensions: Dimensions;
   input_digest: Sha256;
+}
+export interface GripEventPage {
+  schema_version: "1.0";
+  events: GripEvent[];
+  next_after: number;
+  last_available: number;
+}
+export interface GripRequestRecord {
+  schema_version: "1.0";
+  request_id: Id;
+  submission: GripRequestSubmit;
+  receipt: GripRequestReceipt;
+  accepted_at: Timestamp;
+  effective_profile_id: NullableId;
+  effective_model_id: string;
+}
+export interface GripRequestSubmit {
+  schema_version: "1.0";
+  request_id: Id;
+  text: string;
+  profile_id?: NullableId;
+}
+export interface GripRequestReceipt {
+  schema_version: "1.0";
+  request_id: Id;
+  state: "accepted" | "dispatching" | "acknowledged" | "completed" | "failed" | "cancelled" | "outcome_uncertain";
+  work_id: NullableId;
+  native_message_id: string | null;
+  state_revision: Revision;
+  replayed: boolean;
+  detail_code: string | null;
+}
+export interface GripResetCommand {
+  schema_version: "1.0";
+  operation_id: Id;
+  expected_revision: Revision;
+}
+export interface GripSessionResetData {
+  session_revision: Revision;
+}
+export interface GripSnapshot {
+  schema_version: "1.0";
+  event_sequence: number;
+  session_start_sequence: number;
+  session_revision: Revision;
+  native_session_id: string | null;
+  effective_model_id: string | null;
+  active_work: GripWorkRecord | null;
+  pending_decisions: GripDecision[];
+  fenced: boolean;
+  fence_reason: string | null;
+}
+export interface GripWorkRecord {
+  schema_version: "1.0";
+  work_id: Id;
+  originating_request_id: Id;
+  state:
+    | "pending"
+    | "running"
+    | "awaiting_user"
+    | "completed"
+    | "failed"
+    | "stop_requested"
+    | "stopped"
+    | "outcome_uncertain";
+  state_revision: Revision;
+  native_session_id: string | null;
+  model_id: string | null;
+}
+export interface GripStopCommand {
+  schema_version: "1.0";
+  operation_id: Id;
+  target_work_id: Id;
+  reason?: string;
+}
+export interface GripSubscription {
+  schema_version: "1.0";
+  after_sequence: number;
 }
 export interface ImageGenerationPrepare {
   schema_version: "1.0";
