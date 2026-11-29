@@ -9,7 +9,7 @@
 | **Navigator** | Left panel containing **Shots** (storyboards), **Outliner** (published relationships) and **Assets** (catalogue and retained outputs). |
 | **Review workspace** | Central panel containing review modes (**3D Inspection**, **Keyframes**, **Animation**), viewer and review controls. |
 | **Viewport** | The active 3D, keyframe or animation viewing surface inside the Review workspace. |
-| **Assistant panel** | Right panel containing **Copilot**, **Critic**, activity status, **Chat focus** and collapse controls. |
+| **Assistant panel** | Right panel with three tabs: **Copilot**, **Critic** and **Grip**. It also contains activity status, **Chat focus** and collapse controls. |
 | **Conversation** | Scrollable Copilot log of requests, replies, tool/specialist activity, output cards and owner decisions. |
 | **Composer** | Target and context picker, message input, attachments, split **Queue/Steer** Send button, **Stop**, and a row with **Jobs**, **Agents** and Copilot status. |
 | **Splitter** | Keyboard-accessible draggable divider used to resize Navigator and Assistant panels. |
@@ -26,6 +26,8 @@ profile for this project. **Use for this project** selects a newly saved profile
 The generation-attempt limit is editable even before an explicit profile selection.
 Changes affect future requests, not settings frozen into existing work. Refreshing
 status does not start services or consume generation attempts.
+In **Services & models → Authoring profiles**, set the optional **Grip model** to
+override the profile's **Lead model** for Grip. Leave it blank to use **Lead model**.
 
 - **Split view:** Navigator, Review workspace and Assistant panel shown side by side.
 - **Chat focus:** Assistant expands across the Review workspace's area while hiding Review. Navigator remains independently collapsible and resizable. Selecting any catalogue item, version, storyboard shot or retained output automatically restores **Split view** so the chosen media opens immediately in the Review workspace.
@@ -134,6 +136,27 @@ Open **References** inside the picker to add published versions without changing
 - **Realtime Critic badge:** The **Critic** tab header counts reviews currently awaiting human attention (once per review, regardless of finding count). Routine agent self-checks stay out of **Pending** unless escalated with an explicit question; owner-requested critiques count while processing and while unreviewed findings remain, clearing automatically on zero-defect completion or when you click **Done without changes**.
 - **Pending / All inbox:** Defaults to **Pending**, listing compact review cards newest-first with only the **review name** and **24-hour SAST date/time** (`Date unavailable` when unrecorded).
 - **Critique conversation & anchored actions:** Selecting a card displays the original criteria, any lead escalation question, and atomic **Critic** finding entries with clickable target images and expandable evidence, above an anchored Composer that submits selected revisions against the reviewed target/version via **Queue** or **Steer**.
+
+## Grip workstation operator
+
+- **Grip** is the third Assistant tab: **Copilot | Critic | Grip**. It works even
+  with no active project. Switching projects preserves its machine-scoped session,
+  journal and pending decisions, as well as the unsent Grip draft in this browser.
+- Grip shows Markdown replies and groups consecutive routine tool activity. Its
+  controls are **Queue**, **Stop** and **Fresh session**, with no Target, Jobs,
+  Agents, image uploads or Steer. **Queue** submits a request when Grip is idle.
+  **Fresh session** starts a new conversation without deleting journal history and
+  is unavailable while work is active or Grip is fenced.
+- The Grip tab badge counts pending decisions even when another tab is selected.
+  `DecisionCard`s appear above the input:
+  - `permission`: **Approve once** (`approve_once`) allows only the displayed
+    invocation, or choose **Decline** (`decline`). The card shows the proposed
+    command or diff and affected resources.
+  - `user_input`: **Send answer** (`answer` with non-empty text) or **Decline**
+    (`decline`). Answers cannot be whitespace-only or contain credentials.
+
+See the [operator guide](operator.md#grip-workstation-operations) for what Grip
+can and cannot do.
 
 ## Audio and soundtracks
 

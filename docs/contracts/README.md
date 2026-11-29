@@ -25,12 +25,18 @@ the backend/frontend bindings. Wire `schema_version` remains `1.0`.
 - `GripDecision` and `GripDecisionAnswer` bind one approval to an exact invocation,
   revision and fingerprint. Permission cards require a tool, exact command or diff,
   and a `target_paths` array. If the array is empty, the card requires a non-empty
-  summary identifying affected resources. `answer` requires non-empty text.
-  `approve_once` and `decline` require null text.
+  summary identifying affected resources. Allowed actions by decision kind:
+  - `permission`: **Approve once** (`approve_once`) or **Decline** (`decline`).
+  - `user_input`: **Send answer** (`answer` with non-empty text) or **Decline**
+    (`decline`).
+
+  `approve_once` and `decline` require null `text`. An `answer` cannot be
+  whitespace-only or contain credentials.
   The [owner policy](../owner-policy.md#7-machine-scoped-grip-operator) sets hard
   denials that an approval cannot override.
 - `AuthoringProfileUpsert` and `ConfigurationView.profiles[]` optionally carry
-  nullable `grip_model_id`. Existing payloads and profiles remain valid as written.
+  nullable `grip_model_id`. On upsert, `null` clears the override and omission
+  preserves it on an existing profile. Existing payloads and profiles remain valid.
   See the [Grip design](../design/grip-agent.md) for model selection and isolation.
 
 ## Compatible UAT extensions
@@ -84,8 +90,8 @@ same-ID capture receipts. Consumers must accept historical records without them.
   `consuming_version` and `reference` pairs and, for shot-local fields, `shot_id`.
   In a publication batch, `path` is relative to the authored document identified
   by `consuming_version`. These details are separate from the static message.
-- Native `search_web` accepts a non-blank `query` (up to 512 characters) and an
-  optional result `limit` (1–15, default 8). It returns a project-bound
+- Creative Copilot's `search_web` tool accepts a non-blank `query` (up to 512
+  characters) and an optional result `limit` (1–15, default 8). It returns a project-bound
   `WebSearchResult` with ranked `WebSearchHit` records: `title`, exact source
   `url`, bounded `snippets` and nullable `published_at`. This read requires active,
   unfenced work. Hits are discovery leads, not acquired local bytes.

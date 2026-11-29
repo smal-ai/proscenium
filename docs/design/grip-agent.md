@@ -4,9 +4,9 @@
 
 ## Runtime and isolation
 
-- Grip diagnoses and operates the Proscenium workstation. Its native working directory is `${APP_ROOT}`, not a project. No active project is required. Project switches do not change Grip's session, journal or pending decisions.
-- Reuse the `CopilotClient` in `copilot/native.py`, not the creative native session, tool bindings, prompt context or credentials. Create or resume an independent Grip session with `memory={"enabled": False}` and `enable_session_store=False`. Register only the Grip tools below, with no creative workers, tools or project context. A shared client does not grant shared session authority.
-- Store Grip's native session binding, requests, work, command receipts, decisions and ordered journal in a private `grip.sqlite3` under the application data directory (`~/.local/share/proscenium/grip.sqlite3` by default). Initialise only this new store. There are zero migrations on existing registry or project SQLite databases. Profile metadata uses the existing registry representation.
+- Grip diagnoses and operates the Proscenium workstation. Its native working directory is `${APP_ROOT}`, not a project. No active project is required. Project switches do not change Grip's session, journal or pending decisions, or the browser-local draft.
+- Reuse the `CopilotClient` in `copilot/native.py`, not the creative native session, tool bindings or prompt context. Create or resume an independent Grip session with `memory={"enabled": False}` and `enable_session_store=False`. Register only the Grip tools below, with no creative workers, creative MCP bindings or automatic project context. A shared authenticated client does not grant shared session authority or expose credentials as tool data.
+- Store Grip's native session binding, requests, work, command receipts, decisions and ordered journal in a private `0600` `grip.sqlite3` under the application data directory (`~/.local/share/proscenium/grip.sqlite3` by default), outside project directories and project backups. Adding Grip does not migrate existing registry or project databases. Profile metadata uses the existing registry representation.
 - Publish committed journal notifications to the event hub key `__grip__`, reserved internally for Grip. It is not a project ID and is never a route parameter or a valid project stream subscription. SQLite is the replay authority. Owner authentication covers every Grip HTTP request and the socket upgrade. Do not mount Grip handlers on tool or worker channels, or expose them as tools to creative Copilot.
 - Persist admission and dispatch state before native effects. Keep actual native identities when known and record `outcome_uncertain` and fence when they cannot be reconciled. A browser disconnect does not cancel work. Recovery must not automatically resend uncertain native requests, rerun mutations or reuse approvals. Allow at most one active Grip work item. Stop targets that work through native cancellation and cancels its pending decisions. Reset is revision-checked, does not claim an unknown effect was undone, and starts a fresh conversation binding without erasing durable history. Refuse reset while running work or unresolved native effects make it unsafe.
 
@@ -14,7 +14,7 @@
 
 Resolve the first configured model in this order:
 
-1. `AuthoringProfile.grip_model_id` on the selected profile, otherwise its `lead_model_id`. The selected profile is the explicit request `profile_id`, if supplied, else the active project's effective authoring profile. Reject an unknown explicit profile; omitted or null requests use automatic selection.
+1. `grip_model_id` on the selected authoring profile, otherwise its `lead_model_id`. The selected profile is the explicit request `profile_id`, if supplied, otherwise the profile selected for the active project. Reject an unknown explicit profile. An omitted or null profile ID uses automatic selection.
 2. `grip_model_id`, then `lead_model_id`, on the configured default profile, or the first available profile if there is no default.
 3. `runtime.grip_model`, then `runtime.lead_model`.
 
@@ -24,15 +24,16 @@ The optional nullable profile override is editable in **Services & models**. Nul
 
 | Classification | Tool | Bound |
 | --- | --- | --- |
-| Automatic | `grip_inspect_environment` | Bounded, sanitised environment, doctor checks, structured local Git metadata and fixed loopback service probes. No credential resolution, dotenv reads, raw environment dump, Git contents, diffs or remote URLs. MCP status is declaration metadata, not proof of authentication. |
+| Automatic | `grip_inspect_environment` | Bounded, sanitised environment, doctor checks, structured local Git metadata and fixed loopback service probes. No credential resolution, dotenv reads, raw environment dump, Git contents, diffs or remote URLs. MCP declarations and the Blender socket probe do not prove authentication or tool readiness. |
 | Automatic | `grip_list_projects` | Registered project metadata only. |
 | Automatic | `grip_read_config` | Validated non-secret configuration view, not raw private configuration bytes. |
 | Automatic | `grip_inspect_import_source` | Dry-run inspection of the named import source. No registration or writes. |
-| Automatic | `search_web`, `web_fetch` | Public research and fetch. Do not send secrets, private context or authenticated URLs. |
-| Automatic within safe roots | Native `view` | Reads of canonical non-secret paths in explicitly safe roots, including Proscenium docs and skills. The private configuration directory and every `.env*` name are excluded. |
+| Automatic | `search_web` | Public research. Do not send secrets or private context. The backend authenticates its request to the fixed search endpoint without exposing credentials to Grip. Grip results omit the creative `project_id` field. |
+| Automatic unless the URL matches the approval rule | Native `web_fetch` | Public HTTP(S) URLs only, without credentials or query strings. Approval is required when the percent-decoded URL contains `purchase` as a standalone word, matched case-insensitively. Do not send private context. |
+| Automatic within safe roots, otherwise approve once or hard-deny | Native `view` | Reads of canonical non-secret paths in explicitly safe roots, including Proscenium docs and skills, are automatic. Other permitted reads require approval. The private configuration directory and every `.env*` name are excluded. |
 | Approve once | `grip_manage_service` | Start, stop or restart an external unit whose loaded definition, files, executable and independence can be verified before and after the operation. Opaque wrappers and unverified dependency chains are refused. |
 | Approve once | `grip_update_config` | Schema-validated non-secret `config.json` mutation with an exact diff. Raw file and shell writes must not bypass validation. |
-| Approve once | `grip_import_project`, `grip_backup_project`, `grip_verify_backup` | Validate canonical sources, destinations and recovery preconditions. Use the existing operation safeguards. Verification requires approval even when read-only. Report busy or offline prerequisites without bypassing them. |
+| Approve once | `grip_import_project`, `grip_backup_project`, `grip_verify_backup` | Validate canonical sources, destinations and recovery preconditions. Import and backup require an offline runtime, so direct the owner to the offline commands if Studio is running. Verification requires approval even when read-only. |
 | Approve once | `grip_write_file` | Exact unified diff, canonical target and bound prior digest and inode (or proven absence). Revalidate live registration and write through a no-follow directory descriptor under the registration barrier. Systemd and environment backing files inherit the rules of their logical paths, including independence and content checks for named external units and drop-ins. |
 | Automatic only when verified read-only, otherwise approve once or hard-deny | Native `bash` | Apply the classifier below, including to indirect effects. |
 
@@ -72,4 +73,4 @@ HTTP replay follows `Store.events()`: return ascending events strictly after `af
 
 ## Studio
 
-Add **Grip** as the third tab: **Copilot | Critic | Grip**. Keep it usable before project activation and keep its badge in sync with pending Grip decisions even while another tab is selected. Show conversation, activity, decisions, request entry, Stop and Reset. Use the same `DecisionCard` interaction conventions without creative capabilities. No Target, Jobs, Agents, Uploads or Steer chrome. Project selection and creative activity remain separate.
+**Grip** is the third tab: **Copilot | Critic | Grip**. It works before project activation and its badge counts pending decisions even while another tab is selected. Show Markdown replies, grouped tool activity, decisions and a text input with **Queue**, **Stop** and **Fresh session** (Reset). Use the same `DecisionCard` interaction conventions without creative controls: no Target, Jobs, Agents, image uploads or Steer. Project selection and creative activity remain separate.

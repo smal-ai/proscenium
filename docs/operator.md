@@ -43,7 +43,8 @@ chmod 600 "$HOME/.config/proscenium/config.json"
 
 Edit the private configuration to match this workstation:
 
-- `runtime.lead_model`, `worker_model` and `unity_worker_model` select available Copilot models.
+- `runtime.lead_model`, `runtime.worker_model` and `runtime.unity_worker_model` select available Copilot models for creative authoring.
+- Optional `profiles[].grip_model_id` overrides `profiles[].lead_model_id` for Grip without changing the creative lead. In `config.json`, omit it or set it to `null` to use the profile's lead model. Studio uses the profile selected for the active project, otherwise the configured default (`runtime.profile_id`) or the first available profile. If no profile supplies a model, Grip uses optional `runtime.grip_model` (a non-empty model ID when set), then `runtime.lead_model`.
 - `runtime.worker_tools` lists the native and host tools exposed to `authoring-specialist`. Include `skill`, `get_project_capabilities`, `search_web`, `web_fetch`, `validate_authored_document`, `prepare_image_generation`, `prepare_audio_generation`, `prepare_video_generation` and `prepare_mesh_generation` when overriding the default list. `get_project_capabilities` reports omitted recommended names under `missing_worker_tools` without silently widening your override.
 - `search_web` sends public research queries to GitHub Copilot's read-only MCP endpoint during active work. It uses `GH_TOKEN`, then `GITHUB_TOKEN`, then `gh auth token`. `web_fetch` reads selected public URLs. Neither tool acquires files into the workspace.
 - `runtime.unity_editor` must be the installed Editor executable's absolute path when using Unity.
@@ -157,13 +158,31 @@ The CLI refuses configuration symlinks, including symlinked parent directories.
 An implicit missing configuration file uses defaults only if its parent directories
 already exist and pass the safety check.
 
+## Grip workstation operations
+
+**Grip** is an owner-only Studio tab for workstation operations, available without
+an active project. Its [Option A policy](owner-policy.md#7-machine-scoped-grip-operator)
+allows bounded read-only diagnostics automatically. Every mutation needs an
+**Approve once** decision on a `DecisionCard` showing the exact command or diff and
+affected resources. Backup verification also needs approval, although it is read-only.
+An approval cannot grant access to credentials, bypass the typed configuration
+tools or allow direct writes to creative project files, even in inactive projects.
+Grip can inspect an import source and verify a backup while Studio is running.
+Import and backup themselves require a stopped runtime and settled work. Use the
+offline commands in [Backup and restore](#backup-and-restore) for those operations.
+
+Grip can start, stop or restart a verified independent service only after approval.
+It cannot stop or restart `proscenium.service` or change the protected unit or its
+dependencies. When a Proscenium restart is needed, let Grip finish and run
+`proscenium service restart` yourself.
+
 ## Independent services
 
 ComfyUI and LM Studio remain independently installed and operated. The Proscenium
 backend and its agents never automatically start or stop these services, change
 their installation, unload models or clear queues. Explicit operator CLI actions
-are separate. Existing media and feedback remain accessible when a configured
-service is unavailable.
+and approved Grip lifecycle commands are separate. Existing media and feedback
+remain accessible when a configured service is unavailable.
 
 | Profile | Capability | Inputs |
 | --- | --- | --- |
@@ -302,10 +321,11 @@ Clip sequences do not use a render `FrameMap`.
 configured workstation bridges and a manual **Refresh status** control. These reads
 do not start services, perform inference or reserve generation budgets. A listed
 VLM model is not proof of vision inference. Failed probes leave profile editing available.
-Create, edit and select owner-controlled Copilot lead/worker profiles in the same
-menu. Profiles persist privately in `registry.sqlite3`, independently of source
-configuration. New Queue requests freeze their selected model identities. A profile
-selected by any registered project cannot be deleted, and one authoring profile must remain.
+Create, edit and select owner-controlled authoring profiles in the same menu.
+Profiles contain lead and worker model settings and an optional Grip model override.
+Edits persist privately in `registry.sqlite3`, independently of source configuration.
+New Queue requests freeze their selected model identities. A profile selected by
+any registered project cannot be deleted, and one authoring profile must remain.
 
 `services[].available` and `profiles[].scope_status` remain configured metadata.
 The 256 MiB free-VRAM check is a
@@ -329,9 +349,17 @@ Browser/tunnel disconnection leaves admitted work running.
 ## Restart and persistence
 
 - The machine registry defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/proscenium`.
+- Grip keeps its session binding, requests, work, decisions and journal in a private
+  `0600` machine-scoped database, `~/.local/share/proscenium/grip.sqlite3` by default
+  (under the configured `data_directory`). Keep the application data directory outside
+  project directories. Project backups exclude the Grip store. Adding Grip requires
+  no migrations on existing project or registry databases.
 - Each project keeps its application records and retained media under `.proscenium/`.
 - Git/Git LFS retain authored source and pinned dependencies. They do not replace backups of annotations, published media or native conversation history.
-- Restart and unsolicited native aborts restore read models with execution held. Use **Resume** deliberately (`Reconcile only`, `Continue original work` or `Release held queue`) and await `getResumeOperation` completion.
+- For creative Copilot, restart and unsolicited native aborts restore read models with execution held. Use **Resume** deliberately (`Reconcile only`, `Continue original work` or `Release held queue`) and await `getResumeOperation` completion.
+- Grip fences interrupted work whose outcome is unknown. It does not replay the
+  request or reuse its approvals. Inspect the reported workstation effects before
+  retrying manually. **Fresh session** cannot clear that fence.
 - **Stop** controls Copilot, including post-restart cold RPC inactivity reconciliation when prior tool invocations have settled. External jobs have separate cancellation support. A missing native result stays unknown.
 
 ## Backup and restore
