@@ -361,7 +361,10 @@ Browser/tunnel disconnection leaves admitted work running.
 - For creative Copilot, restart and unsolicited native aborts restore read models with execution held. Use **Resume** deliberately (`Reconcile only`, `Continue original work` or `Release held queue`) and await `getResumeOperation` completion.
 - Grip fences interrupted work whose outcome is unknown. It does not replay the
   request or reuse its approvals. Inspect the reported workstation effects before
-  retrying manually. **Fresh session** cannot clear that fence.
+  retrying manually. **Fresh session** is blocked while work is pending, running or
+  stopping. Once the turn has settled, choose **Clear fence & start fresh session**
+  and confirm to start a new conversation. This does not undo or replay prior
+  effects, and the previous requests and events remain in the journal.
 - **Stop** controls Copilot, including post-restart cold RPC inactivity reconciliation when prior tool invocations have settled. External jobs have separate cancellation support. A missing native result stays unknown.
 
 ## Backup and restore

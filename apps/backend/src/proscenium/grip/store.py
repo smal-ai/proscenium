@@ -50,6 +50,21 @@ class GripStore(Store):
             "DELETE FROM records WHERE namespace='mutation_dispatched' AND id=?", (invocation_id,)
         )
 
+    @classmethod
+    def clear_mutations_on_reset(cls, tx: Transaction, reset_sequence: int) -> None:
+        # Retain the uncertain dispatch evidence, linked to the explicit owner reset.
+        for marker in tx.all("mutation_dispatched"):
+            invocation_id = marker["invocation_id"]
+            tx.put(
+                "mutation_cleared_by_owner_reset",
+                invocation_id,
+                marker
+                | {
+                    "reset_sequence": reset_sequence,
+                },
+            )
+            cls.settle_mutation(tx, invocation_id)
+
     @staticmethod
     def mutation_pending(tx: Transaction, work_id: str) -> bool:
         return (

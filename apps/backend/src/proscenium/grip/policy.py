@@ -158,7 +158,9 @@ _SERVICE_READ = {
     "list-unit-files",
     "show",
 }
+_SERVICE_LIST = {"list-units", "list-unit-files"}
 _UNIT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127}")
+_UNIT_GLOB = r"(?!-)(?=[a-zA-Z0-9_.@-]*\*)[a-zA-Z0-9_.@*-]+"
 _SHELL_META = re.compile(r"[;&|<>\r\n`$*?\[\]{}\\#()]")
 _SHELL_TOKEN = re.compile(
     r"""(?P<space>[ \t\r]+)|(?P<comment>\#[^\n]*)|"""
@@ -639,8 +641,8 @@ def _flags(
     return True
 
 
-def _read_probe_arguments(exe: str, args: list[str]) -> bool:
-    unit = _UNIT.pattern
+def _read_probe_arguments(exe: str, args: list[str], *, unit_globs: bool = False) -> bool:
+    unit = rf"(?:{_UNIT.pattern}|{_UNIT_GLOB})" if unit_globs else _UNIT.pattern
     if exe == "systemctl":
         if len(args) < 2 or args[0] != "--user" or args[1] not in _SERVICE_READ:
             return False
@@ -714,9 +716,25 @@ SYSTEM_BIN_DIRS = tuple(Path(p) for p in ("/usr/bin", "/bin", "/usr/sbin", "/sbi
 _SYSTEM_BIN_PARENTS = {Path("/"), Path("/usr"), *SYSTEM_BIN_DIRS}
 
 
-def _read_probe(exe: str, args: list[str]) -> bool:
+def _read_probe(exe: str, args: list[str], command: str) -> bool:
+    unit_globs = (
+        exe == "/usr/bin/systemctl"
+        and len(args) >= 2
+        and args[0] == "--user"
+        and args[1] in _SERVICE_LIST
+    )
+    if unit_globs:
+        # Inspect whole raw words: shlex has already discarded the quoting in args.
+        command = _SHELL_TOKEN.sub(
+            lambda token: "pattern" if re.fullmatch(rf"'{_UNIT_GLOB}'", token[0]) else token[0],
+            command,
+        )
     path = Path(exe)
-    return _read_probe_arguments(path.name, args) and trusted_system_binary(path) is not None
+    return (
+        not _SHELL_META.search(command)
+        and _read_probe_arguments(path.name, args, unit_globs=unit_globs)
+        and trusted_system_binary(path) is not None
+    )
 
 
 def trusted_system_binary(path: Path) -> Path | None:
@@ -974,9 +992,8 @@ def _shell(command: str, scope: Scope) -> PolicyResult:
                 len(segments) == 1
                 and not prefixed
                 and not redirects
-                and not _SHELL_META.search(command)
                 and words
-                and _read_probe(words[0], args)
+                and _read_probe(words[0], args, command)
             ):
                 return PolicyResult("allow", command, [], "Run a verified read-only probe")
             if exe in _SHELL_PROCESS_CONTROL:

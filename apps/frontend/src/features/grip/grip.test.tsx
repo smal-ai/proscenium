@@ -60,14 +60,25 @@ test("Grip renders Markdown and routine tools without any creative controls or l
   assert.match(markup, /<button[^>]+disabled=""[^>]+>.*?Fresh session<\/button>/);
   assert.match(markup, /Run the fixture check/);
   assert.doesNotMatch(markup, /type="file"|data-entity-kind|>Jobs<|>Agents<|>Target:|>Steer</);
-  const fenced = renderGrip(gripData({ snapshot: { ...snapshot, fenced: true, fence_reason: "fixture_fence" } }));
-  assert.match(fenced, /role="alert"><strong>Grip is fenced<\/strong><p>fixture_fence<\/p>/);
-  assert.match(fenced, /<button[^>]+disabled=""[^>]+>.*?Fresh session<\/button>/);
   assert.match(renderGrip(gripData()), /<button[^>]+aria-expanded="false"[^>]*>.*?Fresh session<\/button>/);
   for (const state of ["running", "awaiting_user", "pending", "stop_requested"] as const) {
     const controls = gripAvailability(gripData({ snapshot: { ...snapshot, active_work: { ...work, state } } }), false, false, "  next ");
     assert.equal(controls.canReset, false);
     assert.equal(controls.canStop, state !== "stop_requested");
+  }
+});
+
+test("Grip fences Queue, but lets the owner start a fresh session once work settles", () => {
+  for (const active_work of [null, { ...work, state: "outcome_uncertain" as const }]) {
+    const data = gripData({ snapshot: { ...snapshot, active_work, fenced: true, fence_reason: "fixture_fence" } });
+    const markup = renderGrip(data);
+    assert.match(markup, /role="alert"><strong>Grip is fenced<\/strong><p>fixture_fence<\/p>.*<button type="button" class="subtle" aria-expanded="false">Clear fence &amp; start fresh session<\/button>/);
+    const controls = gripAvailability(data, false, false, "next diagnostic");
+    assert.equal(controls.canReset, true);
+    assert.equal(controls.canQueue, false);
+    assert.equal(gripAvailability(data, true, false, "").canReset, false);
+    assert.equal(gripAvailability(data, false, true, "").canReset, false);
+    assert.equal(gripAvailability({ ...data, connection: "reconnecting" }, false, false, "").canReset, false);
   }
 });
 
@@ -112,6 +123,23 @@ test("Grip journal deduplicates, detects gaps and resets the active view without
   assert.deepEqual(data.events, []);
   assert.deepEqual(data.requests, [request]);
   assert.doesNotMatch(renderGrip(gripData(data)), /Run the fixture check/);
+});
+
+test("Grip advances the session revision once when work and request events mark the same fence", () => {
+  const uncertainWork = { ...work, state: "outcome_uncertain" as const };
+  const uncertainRequest = { ...request, receipt: { ...request.receipt, state: "outcome_uncertain" as const, detail_code: "mutation_outcome_uncertain" } };
+  for (const requestFirst of [false, true]) {
+    const revision = 7;
+    const live = gripData({ snapshot: { ...snapshot, session_revision: revision } });
+    const workEvent = event(requestFirst ? 2 : 1, "work.state_changed", uncertainWork);
+    const requestEvent = event(requestFirst ? 1 : 2, "request.state_changed", uncertainRequest);
+    const fenced = applyGripEvent(live, requestFirst ? requestEvent : workEvent);
+    assert.equal(fenced.snapshot?.fenced, true);
+    assert.equal(fenced.snapshot?.session_revision, revision + 1);
+    const settled = applyGripEvent(fenced, requestFirst ? workEvent : requestEvent);
+    assert.equal(settled.snapshot?.session_revision, revision + 1);
+    assert.equal(settled.snapshot?.fence_reason, "mutation_outcome_uncertain");
+  }
 });
 
 test("profile changes trim, replace and explicitly clear the Grip model", () => {

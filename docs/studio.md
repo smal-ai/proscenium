@@ -144,9 +144,11 @@ Open **References** inside the picker to add published versions without changing
   journal and pending decisions, as well as the unsent Grip draft in this browser.
 - Grip shows Markdown replies and groups consecutive routine tool activity. Its
   controls are **Queue**, **Stop** and **Fresh session**, with no Target, Jobs,
-  Agents, image uploads or Steer. **Queue** submits a request when Grip is idle.
-  **Fresh session** starts a new conversation without deleting journal history and
-  is unavailable while work is active or Grip is fenced.
+  Agents, image uploads or Steer. **Queue** submits a request when Grip is idle and
+  not fenced. **Fresh session** is blocked while work is pending, running or stopping.
+  Once interrupted work has settled, the fence alert offers **Clear fence & start
+  fresh session**. Confirm to start a new conversation without deleting history,
+  undoing prior workstation effects or replaying work.
 - The Grip tab badge counts pending decisions even when another tab is selected.
   `DecisionCard`s appear above the input:
   - `permission`: **Approve once** (`approve_once`) allows only the displayed

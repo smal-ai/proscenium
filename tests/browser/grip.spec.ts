@@ -90,7 +90,13 @@ class GripFixture {
       { method: "POST", path: `${gripBase}/reset`, handler: route => {
         const body: GripResetCommand = route.request().postDataJSON();
         expect(route.request().headers()["idempotency-key"]).toBe(body.operation_id);
+        expect(body.expected_revision).toBe(this.snapshot.session_revision);
         this.resets.push(body);
+        this.snapshot.active_work = null;
+        this.snapshot.native_session_id = null;
+        this.snapshot.fenced = false;
+        this.snapshot.fence_reason = null;
+        this.snapshot.pending_decisions = [];
         this.snapshot.session_revision++;
         this.snapshot.session_start_sequence = this.emit("session.reset", { session_revision: this.snapshot.session_revision }).sequence;
         if (this.loseNextReset) { this.loseNextReset = false; return route.abort("failed"); }
@@ -339,6 +345,51 @@ test("waits for the durable request ID returned when another tab has retained th
   await expect(panel.getByRole("button", { name: "Fresh session" })).toBeEnabled();
   await draft.fill("Follow-up check");
   await expect(queue).toBeEnabled();
+  fixture.studio.assertHermetic();
+});
+
+test("a live fence invalidates the old Fresh session card and requires a new confirmation", async ({ page, baseURL }) => {
+  const fixture = new GripFixture(page, baseURL!);
+  const prefenceRevision = 7;
+  fixture.snapshot.session_revision = prefenceRevision;
+  await fixture.install();
+  await fixture.studio.open();
+  await fixture.openGrip();
+  const panel = fixture.panel();
+  const alert = panel.getByRole("alert").filter({ hasText: "Grip is fenced" });
+  const recover = alert.getByRole("button", { name: "Clear fence & start fresh session" });
+  const confirm = panel.getByRole("region", { name: "Confirm fresh Grip session" });
+  const draft = panel.getByRole("textbox", { name: "Message Grip" });
+  const queue = panel.getByRole("button", { name: "Queue", exact: true });
+  await draft.fill("Inspect the service state");
+  await panel.getByRole("button", { name: "Fresh session", exact: true }).click();
+  await expect(confirm).toBeVisible();
+  const uncertain = { ...running, originating_request_id: "other-tab", state: "outcome_uncertain" as const };
+  fixture.snapshot.active_work = uncertain;
+  fixture.snapshot.fenced = true;
+  fixture.snapshot.fence_reason = "outcome_uncertain";
+  fixture.snapshot.session_revision = prefenceRevision + 1;
+  fixture.emit("work.state_changed", uncertain);
+  await expect(alert).toBeVisible();
+  await expect(confirm).toHaveCount(0);
+  expect(fixture.resets).toHaveLength(0);
+  await expect(queue).toBeDisabled();
+  await expect(recover).toBeEnabled();
+  await recover.click();
+  await expect(confirm.getByText("Starting a fresh session clears the fence and starts a new conversation without undoing or replaying previous workstation effects.", { exact: false })).toBeVisible();
+  await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(recover).toBeFocused();
+  expect(fixture.resets).toHaveLength(0);
+  await recover.click();
+  await confirm.getByRole("button", { name: "Start fresh session", exact: true }).click();
+  await expect(alert).toHaveCount(0);
+  await expect(confirm).toHaveCount(0);
+  await expect(queue).toBeEnabled();
+  expect(fixture.resets).toEqual([{ schema_version: "1.0", operation_id: expect.any(String), expected_revision: prefenceRevision + 1 }]);
+  expect(fixture.submissions).toHaveLength(0);
+  await queue.click();
+  await expect(panel.locator(".user-message")).toContainText("Inspect the service state");
+  expect(fixture.submissions).toHaveLength(1);
   fixture.studio.assertHermetic();
 });
 

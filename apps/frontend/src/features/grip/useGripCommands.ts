@@ -11,8 +11,13 @@ const stoppable = new Set(["pending", "running", "awaiting_user"]);
 export function gripAvailability(data: GripData, busy: boolean, pending: boolean, draft: string) {
   const ready = !!data.snapshot && data.connection === "connected";
   const work = data.snapshot?.active_work;
-  const idle = ready && !work && !data.snapshot?.fenced && !busy && !pending;
-  return { ready, canQueue: idle && !!draft.trim(), canStop: ready && !!work && stoppable.has(work.state) && !busy, canReset: idle };
+  const canAct = ready && !busy && !pending;
+  return {
+    ready,
+    canQueue: canAct && !work && !data.snapshot?.fenced && !!draft.trim(),
+    canStop: ready && !!work && stoppable.has(work.state) && !busy,
+    canReset: canAct && (!work || work.state === "outcome_uncertain"),
+  };
 }
 
 export type GripCommands = ReturnType<typeof useGripCommands>;
