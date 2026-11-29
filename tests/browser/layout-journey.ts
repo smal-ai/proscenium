@@ -50,7 +50,7 @@ export async function verifyLayout(page: Page, origin: string, dpr: number) {
   await page.getByRole("button", { name: "Copilot", exact: true }).click();
   for (let i = 0; i < 40; i++) studio.emit("assistant.completed", { message_id: `message-${i}`, text: `Synthetic message ${i}. ${"Long paragraph. ".repeat(20)}`, native_agent_id: null });
   await expect(page.locator(".assistant-message")).toHaveCount(40);
-  const scroll = page.locator(".chat-scroll");
+  const scroll = page.locator(".copilot-panel .chat-scroll");
   await expect.poll(() => scroll.evaluate(e => e.scrollHeight > e.clientHeight + 200)).toBe(true);
   const atBottom = () => scroll.evaluate(e => e.scrollHeight - e.scrollTop - e.clientHeight);
   await expect.poll(atBottom).toBeLessThan(4);

@@ -997,7 +997,7 @@ test("Signal Lost report renders as Markdown and live deltas respect manual scro
   studio.requests.push(request("initial", "Report on the saved Signal Lost animation without repeating renders."));
   await studio.install(); await studio.open(); await studio.ready();
   const conversation = assistantPanel(page).locator(".conversation");
-  const scroll = assistantPanel(page).locator(".chat-scroll");
+  const scroll = assistantPanel(page).locator(".copilot-panel .chat-scroll");
   const delta = (text: string) => studio.emit("assistant.delta", { message_id: "saved-signal-lost-report", text });
   const split = signalLostReport.indexOf("Macro") + 2;
   delta(signalLostReport.slice(0, split));
@@ -1035,7 +1035,7 @@ test("Target picker keeps naming, References and Composer panels independent at 
   studio.retained = [];
   await studio.install({ catalogue: true, savedLayout: true }); await studio.open(); await studio.ready();
   const assistant = assistantPanel(page);
-  const composer = assistant.locator(".composer");
+  const composer = assistant.locator(".copilot-panel .composer");
   const input = composerMessage(page);
   const bar = targetBar(page);
   const picker = assistant.locator("#request-target-picker");

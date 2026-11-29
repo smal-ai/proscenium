@@ -1,0 +1,9 @@
+.grip-panel[hidden]{display:none}
+.grip-panel .grip-identity{padding:14px;margin:0}
+.grip-identity h2{font-size:12px}
+.grip-identity>div{min-width:0}
+.grip-warning{border:1px solid #806744;border-radius:6px;padding:8px;background:#272217;color:#f1d3a8;overflow-wrap:anywhere}
+.grip-warning p{margin:4px 0 0;color:inherit}
+.grip-panel .chat-recovery>.grip-warning:not(:last-child){margin-bottom:6px}
+.grip-actions{flex-wrap:wrap}
+.grip-actions .assistant-status{margin-left:auto;border:1px solid #363640;border-radius:999px;background:#202027;padding:4px 9px;font-size:11px}

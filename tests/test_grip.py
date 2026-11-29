@@ -91,6 +91,7 @@ class FakeNative:
     def __init__(self):
         self.opens = []
         self.executed = []
+        self.user_input_answers = []
         self.aborts = []
         self.sends = []
         self.host_calls = {}
@@ -242,6 +243,7 @@ class FakeNative:
                         },
                         {"session_id": self.session_id},
                     )
+                    sdk.user_input_answers.append(answer)
                     sdk.executed.append(answer["answer"])
                 self.event("assistant.message", messageId="message-grip", content="Checked")
                 self.event("session.idle")
@@ -399,6 +401,41 @@ def test_model_profile_crud_resolution_and_frozen_history(runtime, tmp_path):
     assert (record["effective_profile_id"], record["effective_model_id"]) == ("first", "grip-first")
     assert snapshot(client)["effective_model_id"] == "grip-first"
     assert native.opens == [("grip-first", None)]
+
+
+def test_user_input_decline_is_durable_and_delivered_to_native(runtime):
+    client, services, _, native, _ = runtime
+    pair(client, services)
+
+    assert post(client, "/requests", request_id="permission", text="change").status_code == 202
+    permission = card(client)
+    assert permission["kind"] == "permission"
+    assert answer(client, permission, "answer", text="ComfyUI").status_code == 422
+    assert answer(client, permission, "decline").status_code == 200
+    wait_state(client, lambda s: s["active_work"] is None)
+
+    assert post(client, "/requests", request_id="question", text="question").status_code == 202
+    question = card(client)
+    assert question["kind"] == "user_input"
+    assert answer(client, question, "approve_once").status_code == 422
+    response = answer(client, question, "decline", text=None, operation="decline-question")
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "declined"
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.user_input_answers == [{"answer": "Declined", "wasFreeform": True}]
+
+    history = client.get(BASE + "/events", params={"limit": 100}).json()["events"]
+    resolved = next(
+        e["payload"]
+        for e in history
+        if e["event_type"] == "decision.resolved"
+        and e["payload"]["decision_id"] == question["decision_id"]
+    )
+    assert resolved["state"] == "declined"
+    assert resolved["response"]["text"] is None
+    replay = answer(client, question, "decline", text=None, operation="decline-question")
+    assert replay.status_code == 200 and replay.json()["replayed"]
+    assert len(native.user_input_answers) == 1
 
 
 def test_owner_http_lifecycle_socket_and_isolated_store(runtime):

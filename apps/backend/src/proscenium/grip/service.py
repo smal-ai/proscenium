@@ -440,7 +440,12 @@ class GripService:
                 if decision["state"] != "pending" or decision["fingerprint"] != body["fingerprint"]:
                     raise DomainError("stale_decision", 409)
                 action, text = body["action"], body["text"]
-                if (action == "answer") != (decision["kind"] == "user_input") or (
+                allowed_actions = (
+                    {"answer", "decline"}
+                    if decision["kind"] == "user_input"
+                    else {"approve_once", "decline"}
+                )
+                if action not in allowed_actions or (
                     action == "answer" and (not text.strip() or credential_text(text))
                 ):
                     raise DomainError("invalid_request", 422)
@@ -692,6 +697,8 @@ class GripService:
             )
             if not answer or not self._current(turn, sid):
                 raise DomainError("stale_decision", 409)
+            if answer["action"] == "decline":
+                return {"answer": "Declined", "wasFreeform": True}
             return {"answer": answer["text"], "wasFreeform": answer["text"] not in choices}
 
         def pre_tool(data: dict[str, Any], context: Any) -> dict[str, Any]:

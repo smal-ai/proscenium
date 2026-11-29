@@ -1,4 +1,13 @@
-import type { Page, Route } from "@playwright/test";
+import type { Page, Route, WebSocketRoute } from "@playwright/test";
+
+export const gripBase = "/api/v1/grip";
+export const idleGrip = { schema_version: "1.0" as const, event_sequence: 0, session_start_sequence: 0, session_revision: 0, native_session_id: null, effective_model_id: "synthetic-grip", active_work: null, pending_decisions: [], fenced: false, fence_reason: null };
+export function idleGripSocket(socket: WebSocketRoute) {
+  socket.onMessage(() => {
+    socket.send(JSON.stringify({ schema_version: "1.0", type: "welcome", earliest_sequence: 0, last_sequence: 0 }));
+    socket.send(JSON.stringify({ schema_version: "1.0", type: "caught_up", through_sequence: 0 }));
+  });
+}
 
 export interface MockRoute {
   method?: string;
@@ -28,7 +37,11 @@ export async function installFakeStudioApi(page: Page, routes: MockRoute[], orig
       return;
     }
     calls.push({ method: request.method(), url: `${url.pathname}${url.search}` });
-    const matched = routes.find(entry =>
+    const defaults: MockRoute[] = [
+      { method: "GET", path: `${gripBase}/snapshot`, body: idleGrip },
+      { method: "GET", path: `${gripBase}/requests`, body: { schema_version: "1.0", items: [], next_cursor: null } },
+    ];
+    const matched = [...routes, ...defaults].find(entry =>
       (!entry.method || entry.method.toUpperCase() === request.method())
       && (typeof entry.path === "string" ? entry.path === url.pathname : entry.path.test(url.pathname)),
     );

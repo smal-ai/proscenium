@@ -3,8 +3,12 @@ import { Plus, RefreshCw, Settings2, X } from "lucide-react";
 import type { ApiClient, AuthoringProfileDelete, AuthoringProfileUpsert, ConfigurationStatus, ConfigurationView, ProjectSettings, ProjectSnapshot } from "../api";
 import { describeError, durableCommand, id } from "./storage";
 
-type Editor = { profileId: string; name: string; lead: string; worker: string; unity: string | null; editing: boolean; customId: boolean; useForProject: boolean };
+type Editor = { profileId: string; name: string; lead: string; worker: string; grip: string; unity: string | null; editing: boolean; customId: boolean; useForProject: boolean };
 type ProfileSummary = ConfigurationView["profiles"][number];
+
+export function authoringProfileCommand(form: Pick<Editor, "profileId" | "name" | "lead" | "worker" | "grip" | "unity">, revision: number, operationId: string): AuthoringProfileUpsert {
+  return { schema_version: "1.0", operation_id: operationId, expected_revision: revision, profile_id: form.profileId, name: form.name.trim(), lead_model_id: form.lead.trim(), grip_model_id: form.grip.trim() || null, worker_model_ids: form.unity ? [form.worker.trim(), form.unity] : [form.worker.trim()] };
+}
 
 export function ConfigurationMenu({ api, configuration, snapshot, onRefresh, onConfigurationChange }: {
   api: ApiClient; configuration: ConfigurationView | null; snapshot: ProjectSnapshot | null; onRefresh: () => Promise<void>; onConfigurationChange: (view: ConfigurationView) => void;
@@ -46,13 +50,13 @@ export function ConfigurationMenu({ api, configuration, snapshot, onRefresh, onC
   }
   function edit(p?: ProfileSummary) {
     setError("");
-    setEditor({ profileId: p?.profile_id ?? "", name: p?.name ?? "", lead: p?.lead_model_id ?? "gpt-6.1-sol", worker: p?.worker_model_ids[0] ?? "gpt-6.1-sol", unity: p && p.worker_model_ids.length > 1 ? p.worker_model_ids.at(-1)! : null, editing: !!p, customId: !!p, useForProject: !p && !!snapshot });
+    setEditor({ profileId: p?.profile_id ?? "", name: p?.name ?? "", lead: p?.lead_model_id ?? "gpt-6.1-sol", worker: p?.worker_model_ids[0] ?? "gpt-6.1-sol", grip: p?.grip_model_id ?? "", unity: p && p.worker_model_ids.length > 1 ? p.worker_model_ids.at(-1)! : null, editing: !!p, customId: !!p, useForProject: !p && !!snapshot });
   }
   async function save() {
     if (!editor || !configuration) return;
     const form = editor;
     await act(async () => {
-      const view = await durableCommand<AuthoringProfileUpsert, ConfigurationView>(`profile.save.${form.profileId}`, () => ({ schema_version: "1.0", operation_id: id(), expected_revision: configuration.revision, profile_id: form.profileId, name: form.name.trim(), lead_model_id: form.lead.trim(), worker_model_ids: form.unity ? [form.worker.trim(), form.unity] : [form.worker.trim()] }), body => api.call("upsertAuthoringProfile", { path: { profile_id: body.profile_id }, body, idempotencyKey: body.operation_id }));
+      const view = await durableCommand<AuthoringProfileUpsert, ConfigurationView>(`profile.save.${form.profileId}`, () => authoringProfileCommand(form, configuration.revision, id()), body => api.call("upsertAuthoringProfile", { path: { profile_id: body.profile_id }, body, idempotencyKey: body.operation_id }));
       onConfigurationChange(view);
       if (form.useForProject && snapshot) await update(form.profileId, snapshot.settings.generation_attempt_limit);
       setEditor(null);
@@ -66,7 +70,7 @@ export function ConfigurationMenu({ api, configuration, snapshot, onRefresh, onC
       if (editor?.profileId === p.profile_id) setEditor(null);
     });
   }
-  const suggestions = [...new Set(["gpt-6.1-sol", "claude-sonnet-5.5", "claude-opus-5.5", "gemini-4-carbon", "gpt-5.3-codex", "claude-haiku-5.5", ...(configuration?.profiles.flatMap(p => [p.lead_model_id, ...p.worker_model_ids]).filter((m): m is string => !!m) ?? [])])];
+  const suggestions = [...new Set(["gpt-6.1-sol", "claude-sonnet-5.5", "claude-opus-5.5", "gemini-4-carbon", "gpt-5.3-codex", "claude-haiku-5.5", ...(configuration?.profiles.flatMap(p => [p.lead_model_id, p.grip_model_id, ...p.worker_model_ids]).filter((m): m is string => !!m) ?? [])])];
   return <div className="configuration-menu"><button aria-label={profile?.name ?? "Services & models"} title="Services & models" aria-expanded={open} onClick={() => setOpen(!open)}><Settings2 size={14} />{profile?.name ?? "Services & models"}</button>{open && <section className="configuration-popover" aria-label="Services and models">
     <header className="section-heading"><h2>Services & models</h2><div className="configuration-actions"><button aria-label="Refresh service status" disabled={probing} onClick={() => void refreshStatus()}><RefreshCw size={13} /></button><button aria-label="Close services and models" onClick={() => setOpen(false)}><X size={14} /></button></div></header>
     <small>Read-only status checks never start services or consume generation attempts.</small>
@@ -78,11 +82,12 @@ export function ConfigurationMenu({ api, configuration, snapshot, onRefresh, onC
         <label>Profile name<input aria-label="Profile name" placeholder="e.g. Claude Sonnet Authoring" required maxLength={120} disabled={busy} value={editor.name} onChange={e => { const name = e.target.value; setEditor({ ...editor, name, profileId: editor.customId ? editor.profileId : name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `profile-${id().slice(0, 8)}` }); }} /></label>
         <label>Profile ID<input aria-label="Profile ID" required readOnly={editor.editing} disabled={busy} value={editor.profileId} onChange={e => setEditor({ ...editor, profileId: e.target.value, customId: true })} /></label>
         <div className="profile-form-row"><label>Lead model<input aria-label="Lead model" list="copilot-model-suggestions" required maxLength={120} disabled={busy} value={editor.lead} onChange={e => setEditor({ ...editor, lead: e.target.value })} /></label><label>Worker model<input aria-label="Worker model" list="copilot-model-suggestions" required maxLength={120} disabled={busy} value={editor.worker} onChange={e => setEditor({ ...editor, worker: e.target.value })} /></label></div>
+        <label>Grip model (optional)<input aria-label="Grip model" list="copilot-model-suggestions" placeholder="Same as lead model" maxLength={120} disabled={busy} value={editor.grip} onChange={e => setEditor({ ...editor, grip: e.target.value })} /></label>
         <datalist id="copilot-model-suggestions">{suggestions.map(model => <option key={model} value={model} />)}</datalist>
         <label className="profile-checkbox"><input type="checkbox" checked={editor.useForProject} disabled={busy || !snapshot} onChange={e => setEditor({ ...editor, useForProject: e.target.checked })} />Use for this project</label>
         <div className="button-row"><button className="primary" disabled={busy}>Save profile</button><button type="button" disabled={busy} onClick={() => setEditor(null)}>Cancel</button></div>
       </form>}
-      {configuration.profiles.map(p => <div key={p.profile_id} className="service-row profile-row"><div className="section-heading"><strong>{p.name}{p.profile_id === effectiveProfileId && <span className="profile-badge">Active</span>}</strong><div className="configuration-actions"><button aria-label={`Edit profile ${p.name}`} disabled={busy} onClick={() => edit(p)}>Edit</button><button aria-label={`Delete profile ${p.name}`} disabled={busy || configuration.profiles.filter(x => x.scope_status === "project_scoped").length <= 1 || snapshot?.settings.default_profile_id === p.profile_id} onClick={() => void remove(p)}>Delete</button></div></div><small>Lead: <code>{p.lead_model_id ?? "Not configured"}</code> · Worker: <code>{p.worker_model_ids.join(", ") || "Not configured"}</code></small></div>)}
+      {configuration.profiles.map(p => <div key={p.profile_id} className="service-row profile-row"><div className="section-heading"><strong>{p.name}{p.profile_id === effectiveProfileId && <span className="profile-badge">Active</span>}</strong><div className="configuration-actions"><button aria-label={`Edit profile ${p.name}`} disabled={busy} onClick={() => edit(p)}>Edit</button><button aria-label={`Delete profile ${p.name}`} disabled={busy || configuration.profiles.filter(x => x.scope_status === "project_scoped").length <= 1 || snapshot?.settings.default_profile_id === p.profile_id} onClick={() => void remove(p)}>Delete</button></div></div><small>Lead: <code>{p.lead_model_id ?? "Not configured"}</code> · Worker: <code>{p.worker_model_ids.join(", ") || "Not configured"}</code> · Grip: <code>{p.grip_model_id ?? "Lead model"}</code></small></div>)}
     </section><section className="configuration-section"><h3>Generation budget</h3><label>Generation attempts per target<input type="number" aria-label="Generation attempt limit" min={1} key={`${snapshot?.project.project_id}.${snapshot?.settings.state_revision}`} defaultValue={snapshot?.settings.generation_attempt_limit ?? configuration.generation_attempt_limit} disabled={busy || !snapshot || !effectiveProfileId} onBlur={e => { const limit = Number(e.target.value); if (snapshot && effectiveProfileId && Number.isInteger(limit) && limit > 0 && limit !== snapshot.settings.generation_attempt_limit) void act(() => update(effectiveProfileId, limit)); }} /></label><small>Changes apply to future requests. Existing work keeps its admitted settings.</small></section>
     <section className="configuration-section"><h3>Independent services</h3>{!configuration.services.length && <p>None configured.</p>}{configuration.services.map(s => {
       const rows = status?.providers.filter(p => p.provider_id === s.provider_id) ?? [];

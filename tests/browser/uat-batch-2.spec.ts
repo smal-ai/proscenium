@@ -22,11 +22,11 @@ test("pending shell Decision stays above Composer with a long bottom-scrolled Co
     await route.fulfill({ json: { schema_version: "1.0", operation_id: answer.operation_id, resource_id: decision.decision_id, state: "updated", state_revision: 4, replayed: false } });
   });
   await studio.open(); await studio.ready();
-  const scroll = page.locator(".chat-scroll");
+  const scroll = page.locator(".copilot-panel .chat-scroll");
   await expect(page.locator(".conversation .user-message")).toHaveCount(40);
   await scroll.evaluate(element => { element.scrollTop = element.scrollHeight; element.dispatchEvent(new Event("scroll")); });
   await expect.poll(() => scroll.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThan(3);
-  const recovery = page.locator(".chat-recovery");
+  const recovery = page.locator(".copilot-panel .chat-recovery");
   const card = recovery.locator(".decision-card");
   await expect(card).toBeInViewport({ ratio: 1 });
   await expect(card.getByRole("heading", { name: "Approve shell command?" })).toBeVisible();
@@ -40,7 +40,7 @@ test("pending shell Decision stays above Composer with a long bottom-scrolled Co
   await expect(details.locator(".fingerprint")).toHaveText(decision.fingerprint);
   await details.locator("summary").click();
   expect(await recovery.evaluate(element => element.nextElementSibling?.classList.contains("composer"))).toBe(true);
-  const composer = page.locator(".composer");
+  const composer = page.locator(".copilot-panel .composer");
   await expect(composer).toBeInViewport({ ratio: 1 });
   const cardBox = (await card.boundingBox())!, composerBox = (await composer.boundingBox())!;
   expect(cardBox.y + cardBox.height).toBeLessThanOrEqual(composerBox.y);
@@ -56,14 +56,14 @@ test("multiple large Decisions share bounded recovery space without hiding Compo
   const studio = new StudioFixture(page, baseURL!);
   studio.snapshot.pending_decisions = Array.from({ length: 5 }, (_, index) => ({ schema_version: "1.0", project_id: projectId, decision_id: `permission-${index}`, work_id: "work", kind: "permission", state: "pending", state_revision: 1, fingerprint: "a".repeat(64), prompt: JSON.stringify({ kind: "shell", fullCommandText: `git push origin branch-${index}\n${"# Exact scope and destination\n".repeat(100)}` }), options: ["approve_once", "decline"] }));
   await studio.install({ savedLayout: true }); await studio.open(); await studio.ready();
-  const recovery = page.locator(".chat-recovery");
+  const recovery = page.locator(".copilot-panel .chat-recovery");
   await expect(recovery.locator(".decision-card")).toHaveCount(5);
   const geometry = await recovery.evaluate(element => ({ height: element.getBoundingClientRect().height, scrollHeight: element.scrollHeight, clientHeight: element.clientHeight, overflow: getComputedStyle(element).overflowY }));
   expect(geometry.height).toBeLessThanOrEqual(1080 * 0.42);
   expect(geometry.scrollHeight).toBeGreaterThan(geometry.clientHeight);
   expect(geometry.overflow).toBe("auto");
   for (const code of await recovery.locator(":scope > .decision-card > .decision-code").all()) expect((await code.boundingBox())!.height).toBeLessThanOrEqual(120);
-  await expect(page.locator(".composer")).toBeInViewport({ ratio: 1 });
+  await expect(page.locator(".copilot-panel .composer")).toBeInViewport({ ratio: 1 });
   await recovery.evaluate(element => { element.scrollTop = element.scrollHeight; });
   await expect(recovery.locator(".decision-card").last().getByRole("button", { name: "Approve once" })).toBeInViewport({ ratio: 1 });
   studio.assertHermetic();
@@ -83,7 +83,7 @@ for (const [kind, prompt, heading, detail] of [
     const studio = new StudioFixture(page, baseURL!);
     studio.snapshot.pending_decisions = [{ schema_version: "1.0", project_id: projectId, decision_id: "decision", work_id: "work", kind, state: "pending", state_revision: 1, fingerprint: "a".repeat(64), prompt, options: [] }];
     await studio.install({ savedLayout: true }); await studio.open(); await studio.ready();
-    const card = page.locator(".chat-recovery .decision-card");
+    const card = page.locator(".copilot-panel .chat-recovery .decision-card");
     if (heading) await expect(card.getByRole("heading", { name: heading })).toBeVisible();
     await expect(card.getByText(detail, { exact: true })).toBeVisible();
     await expect(card.locator(".fingerprint")).toBeHidden();

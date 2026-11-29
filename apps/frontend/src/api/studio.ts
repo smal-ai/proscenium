@@ -1,5 +1,7 @@
 /** Integration-owned component seams. All business records come from generated contracts. */
 import type { ComponentType } from "react";
+import type { GripData } from "../features/grip/useGripData";
+import type { GripCommands } from "../features/grip/useGripCommands";
 import type { ApiClient } from "./client";
 import type { Artifact, ContextSnapshot, Decision, Event, ItemRecord, JobRecord, ProjectSnapshot, RequestRecord, RequestTarget, RetainedArtifactSummary, ReviewTicket, VersionRecord } from "./generated/contracts";
 
@@ -115,7 +117,15 @@ export interface CriticSurfaceProps {
   onSteer?: (text: string, selection: TurnSelection) => void | Promise<void>;
 }
 
+export interface GripSurfaceProps {
+  api: ApiClient;
+  visible: boolean;
+  data: GripData;
+  commands: GripCommands;
+}
+
 export interface StudioComponents {
+  grip?: ComponentType<GripSurfaceProps>;
   assistantStatus?: ComponentType<AssistantStatusProps>;
   review?: ComponentType<ReviewSurfaceProps>;
   outliner?: ComponentType<OutlinerSurfaceProps>;
