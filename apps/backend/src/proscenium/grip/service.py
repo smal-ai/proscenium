@@ -40,6 +40,7 @@ from . import files, tools
 from .policy import (
     MUTATION_TOOLS,
     NATIVE_TOOLS,
+    TASK_COMPLETE_TOOL,
     USER_INPUT_TOOL,
     PolicyResult,
     PolicyViolation,
@@ -771,14 +772,17 @@ class GripService:
                 or not isinstance(sid, str)
                 or not isinstance(data.get("toolArgs"), dict)
                 or data.get("agentId")
-                or name not in NATIVE_TOOLS.keys() | tools.SCHEMAS.keys() | {USER_INPUT_TOOL}
+                or not isinstance(name, str)
+                or name
+                not in NATIVE_TOOLS.keys()
+                | tools.SCHEMAS.keys()
+                | {USER_INPUT_TOOL, TASK_COMPLETE_TOOL}
                 or data.get("workingDirectory") != str(APP_ROOT)
             ):
                 return {
                     "permissionDecision": "deny",
                     "permissionDecisionReason": "Grip cannot attribute this invocation to the current workstation turn.",
                 }
-            assert isinstance(name, str)
             args = data["toolArgs"]
             record = self._pretool_record(turn, sid, native_id, name, args)
             with self.store.transaction() as tx:
@@ -791,9 +795,20 @@ class GripService:
                 tx.put("pre_tool", identity, record)
             turn.pre_tool_arguments[native_id] = args
             turn.tool_events[native_id] = (name, None)
-            if name == USER_INPUT_TOOL:
+            if name in {USER_INPUT_TOOL, TASK_COMPLETE_TOOL}:
                 return {"permissionDecision": "allow"}
-            return {"permissionDecision": "ask"} if name in NATIVE_TOOLS else {}
+            # The CLI can skip native read permission inside its working directory.
+            # Enforce hard denials here without replacing native permission with a hook request.
+            if name == "view":
+                kind, target = "read", {"path": args.get("path")}
+            elif name == "bash" and isinstance(args.get("command"), str):
+                kind, target = "shell", {"fullCommandText": args["command"]}
+            else:
+                return {}
+            policy = classify(kind, name, target, tools.build_scope(self.services))
+            if policy.disposition == "deny":
+                return {"permissionDecision": "deny", "permissionDecisionReason": policy.summary}
+            return {}
 
         def post_tool(data: dict[str, Any], context: Any) -> dict[str, Any]:
             if not self._current(turn, data.get("sessionId")):
@@ -922,13 +937,24 @@ class GripService:
                 if start and isinstance(data.get("toolName"), str):
                     turn.tool_events.setdefault(call_id, (data["toolName"], data.get("arguments")))
                 name = turn.tool_events.get(call_id, ("Grip tool", None))[0]
+                if name == TASK_COMPLETE_TOOL:
+                    return
                 if name not in NATIVE_TOOLS.keys() | tools.SCHEMAS.keys() | {USER_INPUT_TOOL}:
                     name = "Grip tool"
+                summary = "Tool started" if start else "Tool finished"
+                if not start and not success:
+                    error = data.get("error")
+                    message = error.get("message") if isinstance(error, dict) else error
+                    summary = (
+                        " ".join(sanitise_text(message).split())[:240]
+                        if isinstance(message, str)
+                        else ""
+                    ) or "Tool failed"
                 payload = dict(
                     invocation_id=self._invocation(turn, call_id),
                     name=name,
                     state="running" if start else "completed" if success else "failed",
-                    summary="Tool started" if start else "Tool finished",
+                    summary=summary,
                     artifact_ids=[],
                     model_id=work["model_id"],
                 )
@@ -1203,8 +1229,15 @@ class GripService:
         if recorded is None:
             return False, "Grip cannot verify a matching pre-tool invocation."
         name, arguments = recorded
-        if data.get("toolName", name) != name or invocation.get("program_tool_call_id"):
+        if (data.get("toolName") or name) != name or invocation.get("program_tool_call_id"):
             return False, "Grip cannot verify a matching pre-tool invocation."
+        if name == TASK_COMPLETE_TOOL:
+            return (
+                kind in {"custom-tool", TASK_COMPLETE_TOOL}
+                and not data.get("managedApprovalRequired")
+                and data.get("args", arguments) == arguments,
+                "Task completion is allowed.",
+            )
         if name == USER_INPUT_TOOL:
             # The input callback owns the only owner decision for this call.
             return (
