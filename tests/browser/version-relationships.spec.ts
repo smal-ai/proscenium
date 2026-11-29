@@ -318,10 +318,180 @@ test("E2: historical pins, duplicate shot IDs and repeated paths stay distinct",
   await expect(review(page).getByRole("heading", { name: board.name })).toBeVisible();
   await expect(target(page)).toHaveText(`Target: Current view · Shot · ${boardV2.name} · ${shots[0].intent}`);
   await navigator(page).getByRole("button", { name: "Outliner", exact: true }).click();
-  await expect(graphPane.getByRole("heading", { name: board.name })).toBeVisible();
+  await expect(graphPane.getByRole("heading", { name: shots[0].label, exact: true })).toBeVisible();
   await expect(graphPane.getByRole("button", { name: "Uses", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(back).toHaveCount(0);
   expect(studio.submissions).toEqual([]);
+  studio.assertHermetic();
+});
+
+function navigationBoard(studio: StudioFixture) {
+  const [asset, , board] = studio.versionRecords;
+  const root = versionEndpoint(board);
+  const shot = (shot_id: string, label: string) => ({ kind: "shot" as const, board: root.ref, shot_id, label, intent: label, binding_status: "unbound" as const });
+  const opening = shot("shot-1", "Opening"), ending = shot("shot-2", "Ending");
+  const planShot = ({ shot_id, intent }: typeof opening): ShotPlan["shots"][number] => ({ shot_id, intent, camera_intent: "Static",
+    motion_beats: [], scene_version: null, source_range: null, fps: null, frames: [] });
+  const shotPlan: ShotPlan = { schema_version: "1.0", project_id: projectId, plan_id: "navigation-plan", source_commit: board.source_commit,
+    brief_artifact_ids: [], asset_dependencies: [], unresolved: [], shots: [planShot(opening), planShot(ending)] };
+  const routes = [graph(studio, [opening, ending], [
+    { relation: "contains_shot", from: root, to: opening, details: { ordinal: 0 } },
+    { relation: "contains_shot", from: root, to: ending, details: { ordinal: 1 } },
+    { relation: "planned_asset", from: opening, to: versionEndpoint(asset), details: {} },
+    { relation: "board_reference", from: root, to: versionEndpoint(asset), details: {} },
+  ])];
+  studio.snapshot.items = [item(board), item(asset)];
+  return { asset, board, root, opening, ending, shotPlan, routes };
+}
+
+test("Opening the same whole board in Shots resets the focused Outliner shot", async ({ page, baseURL }) => {
+  const studio = new StudioFixture(page, baseURL!);
+  const { board, opening, ending, shotPlan, routes } = navigationBoard(studio);
+  await studio.install({ savedLayout: true, shotPlan, routes });
+  await saveViewing(page, board);
+  await studio.open(); await studio.ready();
+  const pane = navigator(page);
+  const openOutliner = () => pane.getByRole("button", { name: "Outliner", exact: true }).click();
+  const openShots = () => pane.getByRole("button", { name: "Shots", exact: true }).click();
+  const graphPane = outliner(page);
+  const back = graphPane.getByRole("button", { name: "Back", exact: true });
+  await openOutliner();
+  await graphPane.getByRole("treeitem", { name: opening.label }).getByRole("button", { name: "Focus in Outliner" }).click();
+  await expect(graphPane.getByRole("heading", { name: opening.label })).toBeFocused();
+  await expect(back).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Shot · ${board.name} · ${opening.intent}`);
+
+  await openShots();
+  await pane.getByRole("button", { name: "Open storyboard in Review", exact: true }).click();
+  await expect(review(page).getByRole("heading", { name: board.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Storyboard · ${board.name}`);
+  await openOutliner();
+  await expect(graphPane.getByRole("heading", { name: board.name, exact: true })).toBeVisible();
+  await expect(graphPane.getByRole("heading", { name: opening.label })).toHaveCount(0);
+  await expect(back).toHaveCount(0);
+
+  await graphPane.getByRole("treeitem", { name: opening.label }).getByRole("button", { name: "Focus in Outliner" }).click();
+  await expect(back).toBeVisible();
+  await openShots();
+  await pane.getByRole("button", { name: `2. ${ending.shot_id}`, exact: true }).click();
+  await openOutliner();
+  await expect(graphPane.getByRole("heading", { name: ending.label })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Shot · ${board.name} · ${ending.intent}`);
+  await expect(back).toHaveCount(0);
+  studio.assertHermetic();
+});
+
+test("Assets and Copilot open the whole storyboard when its exact version is already being viewed", async ({ page, baseURL }) => {
+  const studio = new StudioFixture(page, baseURL!);
+  const { board, opening, shotPlan, routes } = navigationBoard(studio);
+  shotPlan.shots[0].frames.push({ frame_id: "opening-panel", role: "start", composition: "Opening image", artifact_id: "verified", state: "available", owner_selected: false });
+  await studio.install({ savedLayout: true, shotPlan, routes });
+  await studio.open(); await studio.ready();
+  const pane = navigator(page);
+  const graphPane = outliner(page);
+  const showTab = (name: "Shots" | "Outliner" | "Assets") => pane.getByRole("button", { name, exact: true }).click();
+  const focusOpening = async () => {
+    await graphPane.getByRole("treeitem", { name: opening.label }).getByRole("button", { name: "Focus in Outliner" }).click();
+    await expect(graphPane.getByRole("heading", { name: opening.label })).toBeFocused();
+    await expect(graphPane.getByRole("button", { name: "Back", exact: true })).toBeVisible();
+    await expect(target(page)).toHaveText(`Target: Current view · Shot · ${board.name} · ${opening.intent}`);
+  };
+  const expectWholeBoard = async () => {
+    const workspace = review(page);
+    await expect(workspace.getByRole("heading", { name: board.name, exact: true })).toBeVisible();
+    // Review has a ready panel, but explicitly reopening the board must not choose it.
+    await expect(workspace.getByText("No panel selected. Choose a panel in Shots to review its image.")).toBeVisible();
+    await expect(target(page)).toHaveText(`Target: Current view · Storyboard · ${board.name}`);
+    await showTab("Outliner");
+    await expect(graphPane.getByRole("heading", { name: board.name, exact: true })).toBeVisible();
+    await expect(graphPane.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+  };
+
+  await showTab("Shots");
+  await pane.getByRole("button", { name: "Open storyboard in Review", exact: true }).click();
+  await showTab("Outliner");
+  await focusOpening();
+  await showTab("Assets");
+  const catalogue = pane.getByRole("region", { name: "Version catalogue" });
+  await catalogue.getByRole("button", { name: `Version history for ${board.name}` }).click();
+  await catalogue.getByTitle(`${board.name} (${board.version_id})`, { exact: true }).click();
+  await expectWholeBoard();
+
+  await focusOpening();
+  studio.emit("assistant.completed", { message_id: "exact-board-citation", text: `Open the whole storyboard ${board.version_id}.` });
+  const citation = page.locator(".assistant-message").getByRole("button", { name: `${board.name} · v1`, exact: true });
+  await citation.click();
+  await expectWholeBoard();
+
+  await focusOpening();
+  await showTab("Assets");
+  await pane.getByRole("button", { name: /^Retained media \(\d+\)$/ }).click();
+  await pane.getByRole("button", { name: "Inspect retained concept image legacy", exact: true }).click();
+  await expect(review(page).getByText("Retained media · Not a catalogue version", { exact: true })).toBeVisible();
+  await citation.click();
+  await expectWholeBoard();
+  studio.assertHermetic();
+});
+
+test("Review pass navigation wins over a delayed Outliner Focus lookup on the same board", async ({ page, baseURL }) => {
+  const studio = new StudioFixture(page, baseURL!);
+  const { asset, board, root, opening, shotPlan, routes } = navigationBoard(studio);
+  const passes = ["wide-layout", "wide-grade"].map<JobRecord>(jobId => {
+    const image = retained(`${jobId}-image`, "verified");
+    studio.retained.push(image);
+    return { ...job(jobId, "succeeded"), target: { target_id: jobId, version: root.ref, shot_id: null },
+      artifact_ids: [image.artifact.artifact_id], availability: "complete" };
+  });
+  studio.snapshot.jobs = passes;
+  const assetPath = `${base}/items/${asset.item_id}/versions`;
+  let nextLookup: { entered: ReturnType<typeof deferred>; finish: ReturnType<typeof deferred> } | undefined;
+  await observeGraphAborts(page, assetPath);
+  await studio.install({ savedLayout: true, shotPlan, routes: [...routes, { path: assetPath, handler: async route => {
+    const pending = nextLookup;
+    if (pending) {
+      nextLookup = undefined;
+      pending.entered.release();
+      await pending.finish.promise;
+    }
+    await route.fulfill({ json: pageOf([asset]) });
+  } }] });
+  await saveViewing(page, board);
+  await studio.open(); await studio.ready();
+  await navigator(page).getByRole("button", { name: "Outliner", exact: true }).click();
+  const graphPane = outliner(page);
+  await graphPane.getByRole("treeitem", { name: opening.label }).getByRole("button", { name: "Focus in Outliner" }).click();
+  await expect(graphPane.getByRole("heading", { name: opening.label })).toBeFocused();
+  await expect(target(page)).toHaveText(`Target: Current view · Shot · ${board.name} · ${opening.intent}`);
+  const assetFocus = graphPane.getByRole("treeitem", { name: asset.name, exact: true }).getByRole("button", { name: "Focus in Outliner" });
+  const workspace = review(page);
+  const passPicker = workspace.getByRole("combobox", { name: "Shot / render job", exact: true });
+  const boardLabel = `Target: Current view · Storyboard · ${board.name}`;
+  const aborts = () => page.locator("html").evaluate((html, path) => (JSON.parse(html.dataset.abortedGraph ?? "[]") as string[]).filter(url => url.includes(path)).length, assetPath);
+
+  // The second pass keeps the board root unchanged, so remounting alone cannot fence Focus.
+  for (const pass of passes) {
+    const pending = { entered: deferred(), finish: deferred() };
+    try {
+      await expect(assetFocus).toBeVisible();
+      nextLookup = pending;
+      await assetFocus.click();
+      await pending.entered.promise;
+      const before = await aborts();
+      await passPicker.selectOption(pass.job_id);
+      await expect(target(page)).toHaveText(boardLabel);
+      await expect.poll(aborts).toBe(before + 1);
+      const response = page.waitForResponse(response => new URL(response.url()).pathname === assetPath);
+      pending.finish.release();
+      await (await response).finished();
+
+      await expect(workspace.getByRole("heading", { name: board.name })).toBeVisible();
+      await expect(passPicker).toHaveValue(pass.job_id);
+      await expect(workspace.locator(".review-image img")).toHaveAttribute("src", `${base}/artifacts/${pass.artifact_ids[0]}/content`);
+      await expect(target(page)).toHaveText(boardLabel);
+      await expect(graphPane.getByRole("heading", { name: board.name, exact: true })).toBeVisible();
+      await expect(graphPane.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    } finally { pending.finish.release(); }
+  }
   studio.assertHermetic();
 });
 
@@ -523,7 +693,7 @@ test("Shots can open the sole displayed storyboard without changing the dropdown
   studio.assertHermetic();
 });
 
-test("Review board-wide passes clear a shot pin and Queue the board-wide image", async ({ page, baseURL }) => {
+test("Pending passes use their own shot pins and Queue preserves the exact Review target", async ({ page, baseURL }) => {
   const studio = new StudioFixture(page, baseURL!);
   const board = studio.versionRecords[2];
   const boardRef = versionEndpoint(board).ref;
@@ -534,47 +704,77 @@ test("Review board-wide passes clear a shot pin and Queue the board-wide image",
     artifact_ids: [image.artifact.artifact_id], availability: "complete" };
   const fps = { numerator: 24, denominator: 1 };
   const range = { start: 5, end: 5 };
-  const waiting: JobRecord = { ...job("board-wide-pending", "running"), kind: "render", target: wholeBoard,
-    expected_frames: 1, completed_frames: 0, render_spec: { intent_id: "whole-board", shot_id: null, purpose: "keyframe",
+  const pendingPass = (jobId: string, shotId: string | null, specShotId = shotId): JobRecord => ({ ...job(jobId, "running"), kind: "render",
+    target: { target_id: jobId, version: boardRef, shot_id: shotId },
+    expected_frames: 1, completed_frames: 0, render_spec: { intent_id: jobId, shot_id: specShotId, purpose: "keyframe",
       source_closure_digest: board.source.digest, scene_name: board.name, camera: null, frames: range, fps,
       dimensions: { width: 1, height: 1 }, engine: "Cycles", device: "CPU", samples: 8,
-      colour_management: { view_transform: "AgX", look: "None", exposure: 0, gamma: 1 }, renderer_revision: "synthetic" } };
-  const availability: FrameAvailability = { schema_version: "1.0", project_id: projectId, job_id: waiting.job_id,
-    version_id: board.version_id, source_range: range, fps, available_ranges: [], playable_ranges: [],
-    pending_ranges: [range], failed_ranges: [], state_revision: 1 };
+      colour_management: { view_transform: "AgX", look: "None", exposure: 0, gamma: 1 }, renderer_revision: "synthetic" } });
+  const waiting = pendingPass("board-wide-pending", null);
+  const waitingShot = pendingPass("shot-one-pending", "shot-1");
+  const waitingSpecShot = pendingPass("render-spec-shot-pending", null, "shot-1");
+  const pending = [waiting, waitingShot, waitingSpecShot];
   studio.snapshot.items = [item(board)];
-  studio.snapshot.jobs = [ready, waiting];
-  await studio.install({ savedLayout: true, routes: [
-    { path: `${base}/jobs/${waiting.job_id}/frames`, body: pageOf([]) },
-    { path: `${base}/jobs/${waiting.job_id}/segments`, body: pageOf([]) },
-    { path: `${base}/jobs/${waiting.job_id}/availability`, body: availability },
-  ] });
+  studio.snapshot.jobs = [ready, ...pending];
+  await studio.install({ savedLayout: true, routes: pending.flatMap(({ job_id }) => {
+    const availability: FrameAvailability = { schema_version: "1.0", project_id: projectId, job_id,
+      version_id: board.version_id, source_range: range, fps, available_ranges: [], playable_ranges: [],
+      pending_ranges: [range], failed_ranges: [], state_revision: 1 };
+    return [
+      { path: `${base}/jobs/${job_id}/frames`, body: pageOf([]) },
+      { path: `${base}/jobs/${job_id}/segments`, body: pageOf([]) },
+      { path: `${base}/jobs/${job_id}/availability`, body: availability },
+    ];
+  }) });
   await studio.open(); await studio.ready();
   const pane = navigator(page);
   await pane.getByRole("button", { name: "Shots", exact: true }).click();
   const shot = pane.getByRole("button", { name: "1. shot-1", exact: true });
   const workspace = review(page);
   const pass = workspace.getByRole("combobox", { name: "Shot / render job", exact: true });
+  const composer = page.getByRole("textbox", { name: "Message Copilot" });
+  const queue = page.getByRole("button", { name: "Queue message", exact: true });
+  const pendingFrame = workspace.getByText("Frame 5 pending. No ready review image yet.");
   const shotLabel = `Target: Current view · Shot · ${board.name} · Shot one`;
   const boardLabel = `Target: Current view · Storyboard · ${board.name}`;
 
   await shot.click();
   await expect(target(page)).toHaveText(shotLabel);
+  await pass.selectOption(waitingShot.job_id);
+  await expect(pass).toHaveValue(waitingShot.job_id);
+  await expect(pass.locator("option:checked")).toHaveText(/shot-1 · f5 · keyframe/);
+  await expect(pendingFrame).toBeVisible();
+  await expect(target(page)).toHaveText(shotLabel);
+  await composer.fill("Review the pending shot-one pass");
+  await queue.click();
+  await expect.poll(() => studio.submissions.length).toBe(1);
+  await expect(composer).toHaveValue("");
+  expect(studio.contexts[0]).toMatchObject({ target: null, request_target: { kind: "shot", storyboard_version: boardRef, shot_id: "shot-1" } });
+
   await pass.selectOption(waiting.job_id);
-  await expect(workspace.getByText("Frame 5 pending. No ready review image yet.")).toBeVisible();
+  await expect(pendingFrame).toBeVisible();
   await expect(target(page)).toHaveText(boardLabel);
+  await pass.selectOption(waitingShot.job_id);
+  await expect(pendingFrame).toBeVisible();
+  await expect(target(page)).toHaveText(shotLabel);
+  await pass.selectOption(waiting.job_id);
+  await expect(target(page)).toHaveText(boardLabel);
+  await pass.selectOption(waitingSpecShot.job_id);
+  await expect(pass).toHaveValue(waitingSpecShot.job_id);
+  await expect(pendingFrame).toBeVisible();
+  await expect(target(page)).toHaveText(shotLabel);
 
   await shot.click();
   await expect(target(page)).toHaveText(shotLabel);
   await pass.selectOption(ready.job_id);
   await expect(workspace.getByRole("button", { name: "Annotate presented frame" })).toBeEnabled();
   await expect(target(page)).toHaveText(boardLabel);
-  await page.getByRole("textbox", { name: "Message Copilot" }).fill("Review the whole-board concept");
-  await page.getByRole("button", { name: "Queue message", exact: true }).click();
-  await expect.poll(() => studio.submissions.length).toBe(1);
-  expect(studio.contexts).toHaveLength(1);
-  expect(studio.contexts[0].request_target).toEqual({ kind: "item", version: boardRef });
-  expect(studio.contexts[0].target).toMatchObject({ ...boardRef, artifact_id: image.artifact.artifact_id, origin: "concept", shot_id: null });
+  await composer.fill("Review the whole-board concept");
+  await queue.click();
+  await expect.poll(() => studio.submissions.length).toBe(2);
+  expect(studio.contexts).toHaveLength(2);
+  expect(studio.contexts[1].request_target).toEqual({ kind: "item", version: boardRef });
+  expect(studio.contexts[1].target).toMatchObject({ ...boardRef, artifact_id: image.artifact.artifact_id, origin: "concept", shot_id: null });
   studio.assertHermetic();
 });
 
@@ -1095,6 +1295,54 @@ test("Retained-media inspection has no viewed catalogue root until Review return
   await expect(graphPane.getByRole("heading", { name: viewed.name, exact: true })).toBeVisible();
   await expect(graphPane.getByText("Viewing in Review", { exact: true })).toBeVisible();
   await expect(graphPane.getByRole("combobox", { name: "Published item", exact: true })).toHaveCount(0);
+  studio.assertHermetic();
+});
+
+test("Back to pinned version restores a media-less shot after repeated retained inspection", async ({ page, baseURL }) => {
+  const studio = new StudioFixture(page, baseURL!);
+  const { board, opening, shotPlan, routes } = navigationBoard(studio);
+  await studio.install({ savedLayout: true, shotPlan, routes });
+  await studio.open(); await studio.ready();
+  const pane = navigator(page);
+  const workspace = review(page);
+  const graphPane = outliner(page);
+  const back = graphPane.getByRole("button", { name: "Back", exact: true });
+  const tab = (name: "Shots" | "Assets" | "Outliner") => pane.getByRole("button", { name, exact: true }).click();
+  const openRetained = () => pane.getByRole("button", { name: /^Retained media \(\d+\)$/ }).click();
+  const inspect = async (id: string) => {
+    await pane.getByRole("button", { name: `Inspect retained concept image ${id}`, exact: true }).click();
+    await expect(workspace.getByRole("heading", { name: `Retained concept image · ${id}`, exact: true })).toBeVisible();
+    await expect(workspace.getByText("Retained media · Not a catalogue version", { exact: true })).toBeVisible();
+    await expect(target(page)).toHaveText("Target: Project");
+  };
+  const shotLabel = `Target: Current view · Shot · ${board.name} · ${opening.intent}`;
+
+  await tab("Shots");
+  await pane.getByRole("button", { name: `1. ${opening.shot_id}`, exact: true }).click();
+  await expect(target(page)).toHaveText(shotLabel);
+  await expect(workspace.locator(".review-image")).toHaveCount(0);
+  await tab("Assets");
+  await openRetained();
+  await inspect("legacy");
+  await inspect("verified");
+  await workspace.getByRole("button", { name: "Back to pinned version", exact: true }).click();
+  await expect(target(page)).toHaveText(shotLabel);
+  await expect(workspace.getByRole("heading", { name: board.name, exact: true })).toBeVisible();
+  await tab("Outliner");
+  await expect(graphPane.getByRole("heading", { name: opening.label, exact: true })).toBeVisible();
+  await expect(back).toHaveCount(0);
+
+  // Explicitly opening the whole version is not a dismissal of the inspector.
+  await tab("Assets");
+  await openRetained();
+  await inspect("legacy");
+  const catalogue = pane.getByRole("region", { name: "Version catalogue" });
+  await catalogue.getByRole("button", { name: `Version history for ${board.name}` }).click();
+  await catalogue.getByTitle(`${board.name} (${board.version_id})`, { exact: true }).click();
+  await expect(target(page)).toHaveText(`Target: Current view · Storyboard · ${board.name}`);
+  await tab("Outliner");
+  await expect(graphPane.getByRole("heading", { name: board.name, exact: true })).toBeVisible();
+  await expect(back).toHaveCount(0);
   studio.assertHermetic();
 });
 

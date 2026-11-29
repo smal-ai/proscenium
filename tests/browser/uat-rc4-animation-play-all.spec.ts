@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { expect, test, type Page } from "@playwright/test";
 import type { Artifact, FrameAvailability, FrameReceipt, JobRecord, PreviewSegment } from "../../apps/frontend/src/api";
 import type { MockRoute } from "./fixtures";
-import { base, job, pageOf, projectId, retained, StudioFixture, version } from "./studio-fixture";
+import { base, deferred, job, pageOf, projectId, retained, StudioFixture, version } from "./studio-fixture";
 
 const fps = {numerator: 2, denominator: 1};
 const dimensions = {width: 32, height: 18};
@@ -188,6 +188,119 @@ test("indexed scene playback follows real presented frames and updates after a l
   await expect(complete).toBeVisible();
   await expect(frame).toHaveValue("4");
   await expect(annotate).toBeEnabled();
+  studio.assertHermetic();
+});
+
+async function openSceneWithHeldCitation(page: Page, baseURL: string, passes: number[]) {
+  const cited = version("playback-citation", "playback-citation-v1", "Cited asset");
+  const versionPath = `${base}/items/${cited.item_id}/versions`;
+  let nextLookup: {entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred>} | undefined;
+  // Observe cancellation but still deliver the response to exercise the stale-result guard.
+  await page.addInitScript(path => {
+    const fetch = window.fetch;
+    let aborts = 0;
+    window.fetch = (input, init) => {
+      if (typeof input === "string" && input.startsWith(`${path}?`) && init?.signal) {
+        init.signal.addEventListener("abort", () => { document.documentElement.dataset.playbackCitationAborts = String(++aborts); });
+        return fetch(input, {...init, signal: undefined});
+      }
+      return fetch(input, init);
+    };
+  }, versionPath);
+  const {studio} = await openScene(page, baseURL, (fixture, routes) => {
+    fixture.versionRecords.push(cited);
+    fixture.snapshot.items.push({schema_version: "1.0", project_id: projectId, kind: "asset", name: cited.name,
+      item_id: cited.item_id, current_version_id: cited.version_id, selected_version_id: null, state_revision: 1});
+    routes.push({path: versionPath, handler: async route => {
+      const lookup = nextLookup;
+      if (lookup) {
+        nextLookup = undefined;
+        lookup.entered.release();
+        await lookup.release.promise;
+      }
+      await route.fulfill({json: pageOf([cited])});
+    }});
+    return passes.map(index => renderScene(fixture, routes, index));
+  });
+  // Hide Assets so only the citation can consume the held exact-version lookup.
+  await page.getByRole("navigation", {name: "Navigator tabs"}).getByRole("button", {name: "Shots", exact: true}).click();
+  studio.emit("assistant.completed", {message_id: "playback-citation", text: `Open ${cited.version_id}.`});
+  const citation = page.locator(".assistant-message").getByRole("button", {name: `${cited.name} · v1`, exact: true});
+  const html = page.locator("html");
+  const fenceCitationWith = async (navigate: () => Promise<void>) => {
+    const lookup = {entered: deferred(), release: deferred()};
+    try {
+      nextLookup = lookup;
+      await citation.click();
+      await lookup.entered.promise;
+      const before = Number(await html.getAttribute("data-playback-citation-aborts") ?? 0);
+      await navigate();
+      await expect(html).toHaveAttribute("data-playback-citation-aborts", String(before + 1));
+      const response = page.waitForResponse(response => new URL(response.url()).pathname === versionPath);
+      lookup.release.release();
+      await (await response).finished();
+    } finally { lookup.release.release(); }
+  };
+  return {studio, fenceCitationWith};
+}
+
+test("Seeking back to the requested frame fences a delayed Copilot citation after playback", async ({page, baseURL}) => {
+  const {studio, fenceCitationWith} = await openSceneWithHeldCitation(page, baseURL!, [0]);
+  const review = page.locator("main.review-panel");
+  const transport = review.getByLabel("Review transport", {exact: true});
+  const pass = transport.getByRole("combobox", {name: "Shot / render job"});
+  const frame = transport.getByRole("spinbutton", {name: "Frame", exact: true});
+  const play = transport.getByRole("button", {name: "Play", exact: true});
+  const animation = review.getByRole("button", {name: "Animation", exact: true});
+  const presented = () => page.evaluate(id => JSON.parse(localStorage.getItem(`proscenium.owner.view.context.${id}`)!).target, projectId);
+  const expectFrame = async (ordinal: number) => {
+    await expect(frame).toHaveValue(String(ordinal));
+    await expect.poll(presented).toMatchObject({source_frame: ordinal, render_job_id: scenes[0].id});
+  };
+
+  await animation.click();
+  await expectFrame(1);
+
+  for (const seek of [
+    () => transport.getByRole("button", {name: "Previous frame", exact: true}).click(),
+    async () => { await frame.fill("1"); await frame.press("Enter"); },
+  ]) {
+    await play.click();
+    await expect(review.getByText("Playback complete", {exact: true})).toBeVisible();
+    await expectFrame(2);
+    await fenceCitationWith(async () => {
+      await seek();
+      await expectFrame(1);
+    });
+    await expectFrame(1);
+    await expect(animation).toHaveAttribute("aria-pressed", "true");
+    await expect(pass).toHaveValue(scenes[0].id);
+    await expect(review.getByRole("heading", {name: sceneVersion.name, exact: true})).toBeVisible();
+    await expect(page.locator(".target-bar-label")).toHaveText(`Target: Current view · Scene · ${sceneVersion.name}`);
+  }
+  studio.assertHermetic();
+});
+
+test("Play all fences a delayed Copilot citation when it switches back to the first pass", async ({page, baseURL}) => {
+  const {studio, fenceCitationWith} = await openSceneWithHeldCitation(page, baseURL!, [0, 1]);
+  const review = page.locator("main.review-panel");
+  const transport = review.getByLabel("Review transport", {exact: true});
+  const pass = transport.getByRole("combobox", {name: "Shot / render job"});
+  const animation = review.getByRole("button", {name: "Animation", exact: true});
+  await animation.click();
+  await pass.selectOption(scenes[1].id);
+  await expect(pass).toHaveValue(scenes[1].id);
+
+  await fenceCitationWith(async () => {
+    await transport.getByRole("button", {name: "Play all", exact: true}).click();
+    await expect(pass).toHaveValue(scenes[0].id);
+    await expect(transport.getByText("Scene 1 of 2", {exact: true})).toBeVisible();
+  });
+  await expect(review.getByText("Full animation playback complete", {exact: true})).toBeVisible();
+  await expect(pass).toHaveValue(scenes[1].id);
+  await expect(animation).toHaveAttribute("aria-pressed", "true");
+  await expect(review.getByRole("heading", {name: sceneVersion.name, exact: true})).toBeVisible();
+  await expect(page.locator(".target-bar-label")).toHaveText(`Target: Current view · Scene · ${sceneVersion.name}`);
   studio.assertHermetic();
 });
 

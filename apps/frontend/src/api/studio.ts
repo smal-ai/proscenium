@@ -57,6 +57,7 @@ export interface ReviewSurfaceProps {
   selection?: TurnSelection;
   // An explicit board/shot selection without media must not auto-select another panel.
   storyboardNavigationRevision?: number;
+  onBeginNavigation?: () => number;
   onContextChange: (selection: TurnSelection) => void;
   onContextPreparer?: (prepare: ContextPreparer | null) => void;
   onNavigate?: (version: VersionRecord, selection: TurnSelection) => void;
@@ -90,7 +91,7 @@ export interface OutlinerSurfaceProps extends ReviewNavigationProps {
   api: ApiClient;
   projectId: string;
   version: VersionRecord | null;
-  viewedShotId?: string;
+  viewedShotId?: string | null;
   items: ItemRecord[];
   retainedArtifacts: RetainedArtifactSummary[];
   retainedArtifactReadOrder: number;

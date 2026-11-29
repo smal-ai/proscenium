@@ -74,6 +74,8 @@ Each project maintains one persistent Conversation. Storyboard-first is optional
 - Expanding or collapsing branches leaves Review, the Composer and drafts alone.
   Choosing an exact published version, **Focus in Outliner** and **Back** update
   Review and the Composer's **Current view** target without leaving the Outliner.
+  Selecting a different version or storyboard shot outside Outliner starts a new
+  traversal from that target.
   Use **Open version**, **Open shot in Shots**, **Inspect panel** or **Inspect artefact**
   for deliberate navigation to the exact recorded target. These controls do not
   publish, re-pin dependencies, rewrite Composer drafts or confer owner approval.

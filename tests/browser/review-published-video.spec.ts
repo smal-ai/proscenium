@@ -23,7 +23,7 @@ const viewed = ({ item_id, version_id }: VersionRecord) => ({ item_id, version_i
 // Studio persists the actual selection emitted by Review's onContextChange.
 const emittedContext = (page: Page) => page.evaluate(id => JSON.parse(localStorage.getItem(`proscenium.owner.view.context.${id}`) ?? "null"), projectId);
 
-async function openVersion(page: Page, origin: string, pinned: VersionRecord) {
+async function openVersion(page: Page, origin: string, pinned: VersionRecord, plan = boardPlan) {
   const studio = new StudioFixture(page, origin);
   studio.versionRecords = [pinned];
   studio.snapshot.items = [{
@@ -40,7 +40,7 @@ async function openVersion(page: Page, origin: string, pinned: VersionRecord) {
   } });
   const provenance = retained(provenanceId, "verified", "application/json");
   studio.retained.push({ ...provenance, artifact: { ...provenance.artifact, kind: "document", purpose: "metadata", dimensions: undefined } });
-  await studio.install({ savedLayout: true, routes: [{ path: `${base}/versions/${board.version_id}/shot-plan`, body: boardPlan }] });
+  await studio.install({ savedLayout: true, routes: [{ path: `${base}/versions/${board.version_id}/shot-plan`, body: plan }] });
   await studio.open();
   await studio.ready();
   await page.locator(".catalogue-item-header").filter({ has: page.getByText(pinned.name, { exact: true }) }).click();
@@ -99,5 +99,48 @@ test("storyboard playback drops the open shot and keeps mode shortcuts out of fo
   const playback = { ...emptySelection(), ...viewed(board), view_mode: "animation", request_target: { kind: "item", version: viewed(board) } };
   await expect.poll(() => emittedContext(page)).toEqual(playback);
   expect(await queueCurrentView(page, studio)).toMatchObject(playback);
+  studio.assertHermetic();
+});
+
+test("an unrendered shot stays pinned until the owner switches to whole-board Animation", async ({ page, baseURL }) => {
+  const videoBoard = { ...board, artifact_ids: [videoId] };
+  const plan: ShotPlan = { ...boardPlan, shots: [{ ...boardPlan.shots[0], frames: [] }] };
+  const studio = await openVersion(page, baseURL!, videoBoard, plan);
+  const workspace = review(page);
+  const player = workspace.locator("video");
+  const target = page.locator(".target-bar-label");
+  const boardLabel = "Target: Current view · Storyboard · Proof board";
+  const playback = { ...emptySelection(), ...viewed(board), view_mode: "animation", request_target: { kind: "item", version: viewed(board) } };
+  await expect(player).toHaveJSProperty("videoWidth", 32);
+  await expect(target).toHaveText(boardLabel);
+  await expect.poll(() => emittedContext(page)).toEqual(playback);
+
+  const navigator = page.getByRole("complementary", { name: "Navigator", exact: true });
+  await navigator.getByRole("button", { name: "Shots", exact: true }).click();
+  await navigator.getByRole("button", { name: `1. ${shotId}`, exact: true }).click();
+  await expect(player).toHaveCount(0);
+  await expect(target).toHaveText("Target: Current view · Shot · Proof board · Opening shot");
+  expect(await queueCurrentView(page, studio)).toMatchObject({
+    ...viewed(board), view_mode: "keyframes", target: null, request_target: { kind: "shot", storyboard_version: viewed(board), shot_id: shotId },
+  });
+
+  const inspection = workspace.getByRole("button", { name: "3D Inspection", exact: true });
+  await inspection.click();
+  await expect(player).toHaveCount(0);
+  await expect(inspection).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => emittedContext(page)).toMatchObject({ view_mode: "3d_inspection" });
+
+  const keyframes = workspace.getByRole("button", { name: "Keyframes", exact: true });
+  await keyframes.click();
+  await expect(player).toHaveCount(0);
+  await expect(keyframes).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => emittedContext(page)).toMatchObject({ view_mode: "keyframes" });
+
+  await workspace.getByRole("button", { name: "Animation", exact: true }).click();
+  await expect(player).toHaveJSProperty("videoWidth", 32);
+  await expect(target).toHaveText(boardLabel);
+  await expect.poll(() => emittedContext(page)).toEqual(playback);
+  await player.evaluate((video: HTMLVideoElement) => video.play());
+  await expect.poll(() => player.evaluate((video: HTMLVideoElement) => video.currentTime)).toBeGreaterThan(0);
   studio.assertHermetic();
 });

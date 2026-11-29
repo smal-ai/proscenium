@@ -362,9 +362,9 @@ export const Outliner = memo(function Outliner(props: OutlinerSurfaceProps) {
 });
 
 function ProjectOutliner(props: OutlinerSurfaceProps) {
-  const { connection, version } = props;
-  const versionKey = viewedVersionKey(version);
-  const [traversal, setTraversal] = useState({ versionKey, key: 0 });
+  const { connection, version, viewedShotId } = props;
+  const viewKey = viewedTargetKey(version, viewedShotId);
+  const [traversal, setTraversal] = useState({ viewKey, key: 0 });
   const expectedView = useRef<string>(null);
   const [reconnections, setReconnections] = useState(0);
   const previousConnection = useRef(connection);
@@ -373,21 +373,25 @@ function ProjectOutliner(props: OutlinerSurfaceProps) {
     if (previousConnection.current !== "Connected" && connection === "Connected") setReconnections(count => count + 1);
     previousConnection.current = connection;
   }, [connection]);
-  // Only an external version change resets traversal. The expected pin belongs
+  // Only an external board, shot or version change resets traversal. The expected pin belongs
   // to the same commit as the local navigation, never to a later external open.
-  if (traversal.versionKey !== versionKey) {
-    setTraversal({ versionKey, key: traversal.key + Number(expectedView.current !== versionKey) });
+  if (traversal.viewKey !== viewKey) {
+    setTraversal({ viewKey, key: traversal.key + Number(expectedView.current !== viewKey) });
   }
   useLayoutEffect(() => { expectedView.current = null; });
   return <OutlinerRoot key={traversal.key} {...props} {...live} reconnections={reconnections} onFollowRoot={(record, root) => {
-    expectedView.current = viewedVersionKey(record);
-    if (root.kind === "shot" && props.onSelectShot) props.onSelectShot(record, root.shot_id);
-    else props.onOpenVersion(record);
+    if (root.kind === "shot" && props.onSelectShot) {
+      expectedView.current = viewedTargetKey(record, root.shot_id);
+      props.onSelectShot(record, root.shot_id);
+    } else {
+      expectedView.current = viewedTargetKey(record);
+      props.onOpenVersion(record);
+    }
   }} />;
 }
 
-function viewedVersionKey(version: VersionRecord | null) {
-  return JSON.stringify([version?.item_id, version?.version_id]);
+function viewedTargetKey(version: VersionRecord | null, shotId?: string | null) {
+  return JSON.stringify([version?.item_id, version?.version_id, version?.kind === "storyboard" ? shotId ?? null : null]);
 }
 
 function OutlinerRoot({ overlays, selectionError, reconnections, onFollowRoot, ...props }: OutlinerSurfaceProps & {
@@ -419,7 +423,7 @@ function OutlinerRoot({ overlays, selectionError, reconnections, onFollowRoot, .
     panel.current?.querySelector<HTMLElement>("[data-root-heading]")?.focus();
   }, [history]);
 
-  const focused = history.at(-1) ?? (version ? versionSeed(version) : null);
+  const focused = history.at(-1) ?? (version ? reviewRootSeed(version, props.viewedShotId) : null);
   const trail = history.length ? history : focused ? [focused] : [];
   const restart = () => setRevision(value => value + 1);
   const readKey = JSON.stringify([topologyRevision, reconnections, revision]);
@@ -462,7 +466,7 @@ function OutlinerRoot({ overlays, selectionError, reconnections, onFollowRoot, .
     {selectionError && <p role="status">Live panel choices could not be read. Showing previously read choices.</p>}
     {navigationError?.epoch === reviewNavigationEpoch && <p role="alert" className="relationship-notice">{navigationError.text}</p>}
     {showPicker && <RootPicker {...props} focused={focused?.endpoint ?? null} readKey={readKey} onPick={record => {
-      const next = versionSeed(record);
+      const next = reviewRootSeed(record);
       void navigateRoot(focused && endpointKey(focused.endpoint) === endpointKey(next.endpoint) ? trail : [...trail, next], record);
     }} />}
     <div className="relationship-actions">
@@ -486,7 +490,9 @@ function OutlinerRoot({ overlays, selectionError, reconnections, onFollowRoot, .
   </section>;
 }
 
-function versionSeed(version: VersionRecord): FocusedRoot {
+function reviewRootSeed(version: VersionRecord, shotId?: string | null): FocusedRoot {
   const ref = { item_id: version.item_id, version_id: version.version_id };
-  return { endpoint: versionRoot(ref), summary: { kind: "version", ref, label: version.name, item_kind: version.kind, is_current: false, is_selected: false } };
+  const summary: RelationshipNodeSummary = { kind: "version", ref, label: version.name, item_kind: version.kind, is_current: false, is_selected: false };
+  return version.kind === "storyboard" && shotId ? { endpoint: { kind: "shot", board: ref, shot_id: shotId }, board: summary }
+    : { endpoint: versionRoot(ref), summary };
 }

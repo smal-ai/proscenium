@@ -65,7 +65,7 @@ export const ReviewWorkspace = memo(function ReviewWorkspace(props: ReviewSurfac
   return <Workspace key={`${props.projectId}:${props.version?.version_id ?? "none"}:${props.storyboardNavigationRevision ?? "default"}`} {...props} readyArtifacts={readyArtifacts.current} readiness={readiness}/>;
 });
 
-function Workspace({visible: surfaceVisible = true, api, projectId, version: suppliedVersion, inspectedArtifact, inspectedArtifactSummary, onClearArtifact, jobs, retainedArtifacts, refreshRevision, annotationRevision, selection: external, storyboardNavigationRevision, onNavigate, onContextChange, onContextPreparer, onQueue, readyArtifacts, readiness}: ReviewSurfaceProps & {readyArtifacts: Map<string, Artifact>; readiness: ReturnType<typeof useArtifactObservations>}) {
+function Workspace({visible: surfaceVisible = true, api, projectId, version: suppliedVersion, inspectedArtifact, inspectedArtifactSummary, onClearArtifact, jobs, retainedArtifacts, refreshRevision, annotationRevision, selection: external, storyboardNavigationRevision, onBeginNavigation, onNavigate, onContextChange, onContextPreparer, onQueue, readyArtifacts, readiness}: ReviewSurfaceProps & {readyArtifacts: Map<string, Artifact>; readiness: ReturnType<typeof useArtifactObservations>}) {
   const visible = surfaceVisible && !inspectedArtifact;
   const [refreshedVersion, setRefreshedVersion] = useState<VersionRecord | null>(null);
   const [itemVersions, setItemVersions] = useState<VersionRecord[]>([]);
@@ -165,6 +165,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
   const explicitStoryboardSelection = storyboardNavigationRevision !== undefined;
   // An explicitly selected board or unrendered shot is itself the context, not another shot's first panel.
   const initialised = useRef(explicitStoryboardSelection || Boolean(externalShotId && !external?.target));
+  const initialShotSelection = useRef(Boolean(externalShotId));
   const autoRecoveredInterrupted = useRef(explicitStoryboardSelection);
   const emittedPrimary = useRef("");
   const externalPrimary = JSON.stringify({target: external?.target ?? null, annotation: external?.annotations.map(a => [a.annotation_id,a.saved_revision]) ?? []});
@@ -224,7 +225,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
   const assembly = version?.kind === "sequence" ? artifacts.find(a => a.kind === "video" && a.state === "ready") : undefined;
   const clipReel = version?.kind === "sequence" ? clipSequenceDelivery(artifacts, version.version_id) : undefined;
   const directVideo = version && !clipReel && !activeFrameMap && !frames.length && !segments.length ? directPublishedVideo(artifacts, version) : undefined;
-  const videoOnlyVersion = !!directVideo && !storyboardTargets.length && !mapping && !target && !orderedVersionJobs.some(job => job.kind === "render");
+  const videoOnlyVersion = !!directVideo && !storyboardTargets.length && !mapping && !target && !orderedVersionJobs.some(job => job.kind === "render") && !initialShotSelection.current && !externalShotId && !selectedJobId && mode !== "3d_inspection";
   const mappedSequence = mode === "animation" && !!assembly && !!activeFrameMap;
   const animationVideo = mode === "animation" && !mappedSequence ? directVideo : undefined;
   const unmappedVideoPlayback = Boolean(clipReel || videoOnlyVersion || animationVideo);
@@ -628,15 +629,17 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
   const draftContext = draft ? annotationContext(spatialUnavailable
     ? {...draft.annotation, spatial_hits: [], spatial_status: "unavailable"}
     : draft.annotation, version?.kind) : null;
-  // A presented frame's null shot ID is board-wide. A selected pass also replaces
-  // the previous shot pin while it has no output to present.
-  const viewedShotId = target ? target.shot_id : selectedJobId ? null : externalShotId;
+  // A presented frame owns its shot ID. Without a frame, a selected pass uses
+  // its own shot ID and clears the previous pin if it is board-wide.
+  const selectedJob = selectedJobId ? versionJobs.find(job => job.job_id === selectedJobId) : undefined;
+  const selectedJobShotId = selectedJob ? (selectedJob.target.shot_id ?? selectedJob.render_spec?.shot_id ?? null) : null;
+  const viewedShotId = target ? target.shot_id : selectedJobId ? selectedJobShotId : externalShotId;
   const requestTarget = version ? versionRequestTarget(version, version.kind, mode === "3d_inspection" ? null : viewedShotId) : undefined;
   const context: TurnSelection = inspectedArtifact ? {...emptySelection(), request_target: {kind: "project"}, attachments: !inspectedUnavailable && liveInspectedArtifact?.kind === "image" ? [{artifact_id: inspectedArtifact.artifact_id, role: "reference"}] : []} : draft && draftContext ? {...draftContext, annotations: draft.state === "saved" && !spatialUnavailable ? draftContext.annotations : [],
     // A local capture has no stable artefact ID until the outbox uploads it.
     target: hasServerTarget ? draftContext.target : null,
     attachments: draft.state === "saved" ? draftContext.attachments : hasServerTarget ? [{artifact_id: draft.annotation.target.artifact_id, role: cleanTargetRole(draft.annotation.target)}] : []}
-    : unmappedVideoPlayback ? {...unmappedVideoContext(version), request_target: requestTarget}
+    : unmappedVideoPlayback ? unmappedVideoContext(version)
     : {...emptySelection(), item_id: version?.item_id ?? null, version_id: version?.version_id ?? null,
     request_target: requestTarget,
     view_mode: mode, target: mode === "3d_inspection" || !readyToCapture ? null : target,
@@ -661,8 +664,9 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
   }, [onContextPreparer]);
   useEffect(() => {const selection = JSON.parse(contextKey) as TurnSelection; emittedPrimary.current = JSON.stringify({target: selection.target, annotation: selection.annotations.map(a => [a.annotation_id,a.saved_revision])}); onContextChange(selection);}, [contextKey, onContextChange]);
 
-  function showKeyframe(receipt: FrameReceipt) {
+  function showKeyframe(receipt: FrameReceipt, beginNavigation = true) {
     if (!version) return;
+    if (beginNavigation) onBeginNavigation?.();
     setStoppedAtTerminalGap(false);
     frameInputEdited.current = false;
     const frame = frameTarget(receipt, version);
@@ -680,6 +684,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
   function showStoryboardPanel(index: number) {
     const panel = storyboardTargets[index];
     if (!panel) return;
+    onBeginNavigation?.();
     setStoppedAtTerminalGap(false);
     frameInputEdited.current = false;
     setSelectedJobId(null);
@@ -704,6 +709,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
     }
     if (mode === "animation") {
       const next = Math.trunc(ordinal);
+      if (next !== activeFrameOrdinal || next !== requestedFrame) onBeginNavigation?.();
       setPlaying(false); setCaptureReady(false); setRequestedFrame(next); setSeekNonce(n => n + 1); setFrameInput(String(next)); setFrameNotice("");
       return;
     }
@@ -746,7 +752,9 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
     }
     if (mode !== "animation") return;
     if (mappedSequence && activeFrameMap) {
-      setRequestedFrame(Math.min(activeFrameMap.map.frame_count, Math.max(1, requestedFrame + delta)));
+      const next = Math.min(activeFrameMap.map.frame_count, Math.max(1, requestedFrame + delta));
+      if (next !== activeFrameOrdinal || next !== requestedFrame) onBeginNavigation?.();
+      setRequestedFrame(next);
       setFrameNotice("");
       return;
     }
@@ -757,12 +765,13 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
     }
     if (!currentFrames.length) return;
     const ordinal = Math.max(1, activeFrameOrdinal + delta);
+    if (ordinal !== activeFrameOrdinal || ordinal !== requestedFrame) onBeginNavigation?.();
     setRequestedFrame(ordinal); setSeekNonce(n => n + 1); setCaptureReady(false);
     const pending = !currentFrames.some(f => f.source_frame === ordinal) && isFrameRendering(ordinal, activeJob, availability);
     setFrameNotice(pending ? `Frame ${ordinal} is pending. Last identified image retained.` : "");
   }
 
-  function chooseJob(identity:string) {
+  function chooseJob(identity:string, beginNavigation = true) {
     setPlayAll(false);
     setStoppedAtTerminalGap(false);
     setPlaying(false);
@@ -773,11 +782,12 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
     const image=job ? generationOutputs(job,artifacts)[0] : undefined;
     const selectable = passJobs.some(pass => pass.job_id === identity);
     if (!version || (!first && !image && !selectable)) {setError(`No ready review output for ${identity}. Current image and job retained.`);return;}
+    if (beginNavigation) onBeginNavigation?.();
     initialised.current = true;
     setSelectedJobId(identity);
     setSequenceJobId(first && version.kind === "sequence" ? identity : null);
     setCaptureReady(false);setRange(null);setTargetCamera(null);setError("");
-    if(first) showKeyframe(first);
+    if(first) showKeyframe(first, false);
     else if(image){setMode("keyframes");setTarget(imageTarget(image,version,versionJobs));setRequestedFrame(1);setFrameInput("1");}
     else {
       const start = job?.render_spec?.frames.start ?? 1;
@@ -787,6 +797,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
 
   function changeMode(next: Mode) {
     if (mode !== next) {
+      onBeginNavigation?.();
       invalidatePendingPlacement();
       frameInputEdited.current = false;
       if (!draftId && target && reviewJobId && targetJobId(target, orderedVersionJobs, artifacts, sequenceJobId) === reviewJobId) {
@@ -804,7 +815,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
       if (next === "animation" && !(assembly && activeFrameMap)) {
         const passes = selectablePassJobs(orderedVersionJobs, next, artifacts);
         if (!passes.some(job => job.job_id === reviewJobId)) {
-          if (passes[0]) chooseJob(passes[0].job_id);
+          if (passes[0]) chooseJob(passes[0].job_id, false);
         }
       }
     }
@@ -827,7 +838,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
     setPlaying(true);
   }
 
-  function playScene(job: JobRecord, index: number) {
+  function playScene(job: JobRecord, index: number, beginNavigation = false) {
     if (!version) return false;
     setStoppedAtTerminalGap(false);
     const first = frames.find(receipt => receipt.job_id === job.job_id);
@@ -842,6 +853,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
     const firstTarget = frameTarget(first, version);
     const atConfirmedStart = reviewJobId === job.job_id && captureReady && target?.render_job_id === job.job_id && target.source_frame === startFrame;
     frameInputEdited.current = false;
+    if (beginNavigation) onBeginNavigation?.();
     setSelectedJobId(job.job_id);
     if (!atConfirmedStart) {
       setTarget(firstTarget);
@@ -860,7 +872,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
   }
 
   function startPlayAll() {
-    if (visible && animationPasses[0]) playScene(animationPasses[0], 0);
+    if (visible && animationPasses[0]) playScene(animationPasses[0], 0, true);
   }
 
   function advancePlayAll() {
@@ -868,7 +880,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
     const next = animationPasses[currentAnimIndex + 1];
     if (!next) {setPlayAll(false);return false;}
     // On failure playScene stops and reports the missing start instead of claiming completion.
-    playScene(next, currentAnimIndex + 1);
+    playScene(next, currentAnimIndex + 1, false);
     return true;
   }
 

@@ -103,6 +103,8 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
   const [version, setVersion] = useState<VersionRecord | null>(() => projectId ? readPrivate(`view.version.${projectId}`) : null);
   const versionRef = useRef(version); versionRef.current = version;
   const [inspectedArtifact, setInspectedArtifact] = useState<Artifact | null>(null);
+  const inspectedArtifactRef = useRef(inspectedArtifact); inspectedArtifactRef.current = inspectedArtifact;
+  const pinnedShotRef = useRef<{ item_id: string; version_id: string; shot_id: string } | null>(null);
   const [reviewNavigationEpoch, setReviewNavigationEpoch] = useState(0);
   const [storyboardNavigationRevision, setStoryboardNavigationRevision] = useState<number>();
   const reviewNavCounter = useRef(0);
@@ -136,10 +138,6 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
   const latestId = currentItem?.current_version_id ?? version?.version_id;
   const latestShort = latestId ? shortVersionLabel(latestId) : "";
   const inspectedArtifactSummary = inspectedArtifact ? data.retainedArtifacts.find(r => r.artifact.project_id === projectId && r.artifact.artifact_id === inspectedArtifact.artifact_id) ?? null : null;
-  const onClearArtifact = useCallback(() => {
-    beginReviewNavigation();
-    setInspectedArtifact(null);
-  }, [beginReviewNavigation]);
   const [selection, setSelection] = useState<TurnSelection>(() => projectId ? readPrivate<TurnSelection>(`view.context.${projectId}`) ?? emptySelection() : emptySelection());
   const contextPreparer = useRef<ContextPreparer | null>(null);
   const onContextPreparer = useCallback((prepare: ContextPreparer | null) => { contextPreparer.current = prepare; }, []);
@@ -164,6 +162,18 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
     setSelection(captured);
     if (projectId) writePrivate(`view.context.${projectId}`, captured);
   }, [projectId]);
+  const onClearArtifact = useCallback(() => {
+    beginReviewNavigation();
+    const pinnedShot = pinnedShotRef.current;
+    pinnedShotRef.current = null;
+    setInspectedArtifact(null);
+    const current = versionRef.current;
+    if (pinnedShot && current?.kind === "storyboard" && pinnedShot.item_id === current.item_id && pinnedShot.version_id === current.version_id) {
+      // Restore only the request pin. Review retains its own presented frame and draft.
+      onContextChange({ ...emptySelection(), item_id: current.item_id, version_id: current.version_id,
+        view_mode: "keyframes", request_target: versionRequestTarget(current, "storyboard", pinnedShot.shot_id) });
+    }
+  }, [beginReviewNavigation, onContextChange]);
   const board = data.items.find(item => item.kind === "storyboard" && (item.selected_version_id || item.current_version_id));
   const boardId = board?.item_id;
   const boardVersionId = board?.selected_version_id ?? board?.current_version_id;
@@ -202,17 +212,22 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
     setLoadingLatest(false);
   }, []);
   const onSelect = useCallback((next: VersionRecord) => {
-    beginReviewNavigation();
+    const epoch = beginReviewNavigation();
+    pinnedShotRef.current = null;
     const version = versionRef.current;
+    const sameVersion = Boolean(version && next.project_id === version.project_id && next.item_id === version.item_id && next.version_id === version.version_id);
+    const clearingShot = next.kind === "storyboard" && Boolean(matchingStoryboardShot(next, selectionRef.current.request_target) || inspectedArtifactRef.current);
     resetPublicationStatus();
     setInspectedArtifact(null);
     setLayout(previous => previous.mode === "chat_focus" ? { ...previous, mode: "split" } : previous);
     setVersion(next);
     writePrivate(`view.version.${projectId}`, next);
-    if (version && next.project_id === version.project_id && next.item_id === version.item_id && next.version_id === version.version_id) return;
-    setStoryboardNavigationRevision(undefined);
+    if (sameVersion && !clearingShot) return;
+    // Reopening the exact board is deliberate. Do not select its first panel again.
+    setStoryboardNavigationRevision(sameVersion ? epoch : undefined);
     setShotTarget(undefined);
-    onContextChange({ ...emptySelection(), item_id: next.item_id, version_id: next.version_id, view_mode: "keyframes" });
+    onContextChange({ ...emptySelection(), item_id: next.item_id, version_id: next.version_id, view_mode: "keyframes",
+      ...(sameVersion ? { request_target: versionRequestTarget(next, next.kind) } : {}) });
   }, [beginReviewNavigation, resetPublicationStatus, setLayout, projectId, onContextChange]);
   async function viewLatestVersion(item: ItemRecord, previousVersion: VersionRecord, targetVersionId: string) {
     if (!projectId || latestRequest.current) return;
@@ -251,6 +266,7 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
   }
   const onNavigate = useCallback((next: VersionRecord, context: TurnSelection) => {
     const epoch = beginReviewNavigation();
+    pinnedShotRef.current = null;
     setStoryboardNavigationRevision(next.kind === "storyboard" && !context.target ? epoch : undefined);
     setShotTarget(undefined);
     resetPublicationStatus();
@@ -277,6 +293,11 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
   const onInspectArtifact = useCallback((artifact: Artifact) => {
     beginReviewNavigation();
     resetPublicationStatus();
+    if (!inspectedArtifactRef.current) {
+      const current = versionRef.current;
+      const shotId = current?.kind === "storyboard" ? matchingStoryboardShot(current, selectionRef.current.request_target) : undefined;
+      pinnedShotRef.current = current && shotId ? { item_id: current.item_id, version_id: current.version_id, shot_id: shotId } : null;
+    }
     setInspectedArtifact(artifact);
     setLayout(previous => previous.mode === "chat_focus" ? { ...previous, mode: "split" } : previous);
     if (!versionRef.current) onContextChange({ ...emptySelection(), request_target: { kind: "project" }, attachments: artifact.state === "ready" && artifact.kind === "image" ? [{ artifact_id: artifact.artifact_id, role: "reference" }] : [] });
@@ -309,8 +330,9 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
     }
   }, [projectId, canSteer, activeWork?.work_id, setRightTab]);
   const activeVersionRevision = data.baseRevision + (version && Object.hasOwn(data.versionRevisions, version.version_id) ? data.versionRevisions[version.version_id] : 0);
-  const reviewProps = useMemo<ReviewSurfaceProps>(() => ({ visible: !chatFocus, api, projectId: projectId ?? "", version, inspectedArtifact, inspectedArtifactSummary, onClearArtifact, selection, storyboardNavigationRevision, jobs: data.jobs, items: data.items, retainedArtifacts: data.retainedArtifacts, refreshRevision: activeVersionRevision, annotationRevision: data.baseRevision, onContextChange, onContextPreparer, onNavigate, onQueue }),
-    [chatFocus, api, projectId, version, inspectedArtifact, inspectedArtifactSummary, onClearArtifact, selection, storyboardNavigationRevision, data.jobs, data.items, data.retainedArtifacts, activeVersionRevision, data.baseRevision, onContextChange, onContextPreparer, onNavigate, onQueue]);
+  const reviewProps = useMemo<ReviewSurfaceProps>(() => ({ visible: !chatFocus, api, projectId: projectId ?? "", version, inspectedArtifact, inspectedArtifactSummary, onClearArtifact, selection, storyboardNavigationRevision, jobs: data.jobs, items: data.items, retainedArtifacts: data.retainedArtifacts, refreshRevision: activeVersionRevision, annotationRevision: data.baseRevision, onBeginNavigation: beginReviewNavigation, onContextChange, onContextPreparer, onNavigate, onQueue }),
+    [chatFocus, api, projectId, version, inspectedArtifact, inspectedArtifactSummary, onClearArtifact, selection, storyboardNavigationRevision, data.jobs, data.items, data.retainedArtifacts, activeVersionRevision, data.baseRevision, beginReviewNavigation, onContextChange, onContextPreparer, onNavigate, onQueue]);
+  const viewedShotId = !inspectedArtifact && version?.kind === "storyboard" ? matchingStoryboardShot(version, selection.request_target) ?? null : null;
   const Review = components.review;
   const Outliner = components.outliner;
   const Catalogue = components.catalogue ?? CatalogueFallback;
@@ -335,7 +357,7 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
         {layout.navigatorCollapsed && <div className="panel-rail"><button aria-label="Expand Navigator" title="Expand Navigator" onClick={() => setLayout(previous => ({ ...previous, navigatorCollapsed: false }))}><PanelLeft size={17} /></button>{(["Shots", "Outliner", "Assets"] as const).map(tab => { const Icon = tab === "Shots" ? Film : tab === "Outliner" ? Layers : Box; return <button key={tab} aria-label={tab} title={tab} onClick={() => { chooseNavigatorTab(tab); setLayout(previous => ({ ...previous, navigatorCollapsed: false })); }}><Icon size={17} /></button>; })}</div>}
         <div className="panel-expanded" hidden={layout.navigatorCollapsed}><nav className="panel-tabs" aria-label="Navigator tabs">{(["Shots", "Outliner", "Assets"] as const).map(tab => <button key={tab} aria-selected={leftTab === tab} onClick={() => chooseNavigatorTab(tab)}>{tab}</button>)}<button className="panel-control" aria-label="Collapse Navigator" title="Collapse Navigator" onClick={() => setLayout(previous => ({ ...previous, navigatorCollapsed: true }))}><PanelLeft size={15} /></button></nav>
         <div className="left-scroll">{!projectId ? <Empty icon={<Layers size={24} />} title="No active project" text="Open or create a workstation folder using the project menu." /> : <>
-          {Outliner && <Outliner reviewNavigationEpoch={reviewNavigationEpoch} onBeginNavigation={beginReviewNavigation} isCurrentReviewNavigation={isCurrentReviewNavigation} api={api} projectId={projectId} version={inspectedArtifact ? null : version} viewedShotId={version?.kind === "storyboard" ? matchingStoryboardShot(version, selection.request_target) : undefined} items={data.items} retainedArtifacts={data.retainedArtifacts} retainedArtifactReadOrder={data.retainedArtifactReadOrder} selectionRevision={data.selectionRevision} hydrated={data.hydrated} visible={!layout.navigatorCollapsed && leftTab === "Outliner"} topologyRevision={data.catalogueRevision} connection={data.connection} onOpenVersion={onOpenOutlinerVersion} onOpenShot={onOpenShot} onSelectShot={onSelectShot} onInspectArtifact={onInspectArtifact} />}
+          {Outliner && <Outliner reviewNavigationEpoch={reviewNavigationEpoch} onBeginNavigation={beginReviewNavigation} isCurrentReviewNavigation={isCurrentReviewNavigation} api={api} projectId={projectId} version={inspectedArtifact ? null : version} viewedShotId={viewedShotId} items={data.items} retainedArtifacts={data.retainedArtifacts} retainedArtifactReadOrder={data.retainedArtifactReadOrder} selectionRevision={data.selectionRevision} hydrated={data.hydrated} visible={!layout.navigatorCollapsed && leftTab === "Outliner"} topologyRevision={data.catalogueRevision} connection={data.connection} onOpenVersion={onOpenOutlinerVersion} onOpenShot={onOpenShot} onSelectShot={onSelectShot} onInspectArtifact={onInspectArtifact} />}
           {leftTab === "Assets" && <Catalogue api={api} projectId={projectId} {...catalogueIdentity} visible={!layout.navigatorCollapsed} items={data.items} retainedArtifacts={data.retainedArtifacts} selectedVersionId={version?.version_id ?? null} refreshRevision={data.catalogueMetadataRevision} onSelect={onSelect} onInspectArtifact={onInspectArtifact} onCreateAsset={onCreateAsset} />}
           {leftTab === "Outliner" && !Outliner && <Empty icon={<PanelLeft size={24} />} title="Outliner unavailable" text="Published relationship navigation is not installed." />}
           {leftTab === "Shots" && (Storyboards ? <Storyboards {...reviewProps} externalTarget={shotTarget} refreshRevision={data.catalogueMetadataRevision} /> : <Empty icon={<Film size={24} />} title="Shot browser unavailable" text="Storyboard navigation is not installed. Published items remain available under Assets." />)}
@@ -374,8 +396,13 @@ function Empty({ icon, title, text }: { icon: React.ReactNode; title: string; te
   return <div className="empty-panel">{icon}<h3>{title}</h3><p>{text}</p></div>;
 }
 
-function ReviewFallback({ visible = true, version, projectId, hasProject, inspectedArtifact, inspectedArtifactSummary, retainedArtifacts, selection, storyboardNavigationRevision, onClearArtifact, onContextChange, onContextPreparer }: ReviewSurfaceProps & { hasProject: boolean }) {
+function ReviewFallback({ visible = true, version, projectId, hasProject, inspectedArtifact, inspectedArtifactSummary, retainedArtifacts, selection, storyboardNavigationRevision, onClearArtifact, onBeginNavigation, onContextChange, onContextPreparer }: ReviewSurfaceProps & { hasProject: boolean }) {
   const [mode, setMode] = useState<"3d_inspection" | "keyframes" | "animation">("keyframes");
+  const chooseMode = useCallback((next: typeof mode) => {
+    if (mode === next) return;
+    onBeginNavigation?.();
+    setMode(next);
+  }, [mode, onBeginNavigation]);
   const external = useRef(selection);
   external.current = selection;
   const [handledNavigation, setHandledNavigation] = useState(storyboardNavigationRevision);
@@ -390,11 +417,11 @@ function ReviewFallback({ visible = true, version, projectId, hasProject, inspec
       if (!visible || inspectedArtifact) return;
       if (typingTarget(event.target) || event.ctrlKey || event.altKey || event.metaKey) return;
       const modes = { "1": "3d_inspection", "2": "keyframes", "3": "animation" } as const;
-      if (event.key in modes) { event.preventDefault(); setMode(modes[event.key as keyof typeof modes]); }
+      if (event.key in modes) { event.preventDefault(); chooseMode(modes[event.key as keyof typeof modes]); }
     }
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [visible, inspectedArtifact]);
+  }, [visible, inspectedArtifact, chooseMode]);
   useEffect(() => {
     if (inspectedArtifact) {
       const context: TurnSelection = { ...emptySelection(), request_target: { kind: "project" }, attachments: liveInspectedArtifact?.state === "ready" && liveInspectedArtifact.kind === "image" ? [{ artifact_id: liveInspectedArtifact.artifact_id, role: "reference" }] : [] };
@@ -407,5 +434,5 @@ function ReviewFallback({ visible = true, version, projectId, hasProject, inspec
     onContextChange(context);
   }, [mode, version, projectId, inspectedArtifact, liveInspectedArtifact, storyboardNavigationRevision, onContextChange, onContextPreparer]);
   if (inspectedArtifact) return <RetainedReview visible={visible} inspectedArtifact={liveInspectedArtifact} {...{projectId, version, inspectedArtifactSummary, onClearArtifact}}/>;
-  return <ReviewEmpty {...{mode, hasProject, version}} onChange={setMode}/>;
+  return <ReviewEmpty {...{mode, hasProject, version}} onChange={chooseMode}/>;
 }
