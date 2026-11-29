@@ -56,6 +56,9 @@ Each project maintains one persistent Conversation. Storyboard-first is optional
   intent, not scene binding, included source files or evidence of on-screen use.
   An omitted field means unrecorded, while an empty list declares no shot-local
   pins. Board-wide asset dependencies remain separate.
+  Selecting a published version, shot or panel there updates Review and the
+  Composer's **Current view** target. Opening the tab alone does not navigate.
+  Use **Open storyboard in Review** to target the whole board already shown in Shots.
 - **Outliner** is read-only. Choose an exact published version, then switch between
   **Uses** and **Used by**. Expand one node at a time to read its direct relationships.
   **Used by** defaults to **Latest per item** (`latest_per_item`): it prefers the
@@ -68,7 +71,11 @@ Each project maintains one persistent Conversation. Storyboard-first is optional
   Follow pagination for more direct relationships. Partial coverage is not proof
   that nothing uses the version. Use **Refresh relationships** after a stale page
   or to check coverage again.
-- Browsing and expanding the Outliner leave Review, the Composer and drafts alone.
+- Expanding or collapsing branches leaves Review, the Composer and drafts alone.
+  Choosing an exact published version, **Focus in Outliner** and **Back** update
+  Review and the Composer's **Current view** target without leaving the Outliner.
+  Selecting a different version or storyboard shot outside Outliner starts a new
+  traversal from that target.
   Use **Open version**, **Open shot in Shots**, **Inspect panel** or **Inspect artefact**
   for deliberate navigation to the exact recorded target. These controls do not
   publish, re-pin dependencies, rewrite Composer drafts or confer owner approval.

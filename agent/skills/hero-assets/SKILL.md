@@ -86,6 +86,9 @@ heroes in Blender with `mpfb2` or source existing humanoids with `mixamo`.
    reference requirement for either SD-Turbo profile. Follow
    the `image-generation` skill: prepare the standalone
    concept and pass the exact `submit_request` to `submit_generation`.
+   On `comfy-image-1`, follow the `image-generation` skill's FLUX.2 prompting craft: use
+   subject-first, positive phrasing, bind hex colours to named objects and keep the
+   seed fixed for single-variable VLM corrections.
 5. Wait with `get_job(job_id=..., wait_seconds=15)` and inspect the output inline
    with `get_artifact`. If capabilities report a `configured` or `ready` VLM
    provider, call `request_vlm_review` with a short `title`, visual `criteria`,

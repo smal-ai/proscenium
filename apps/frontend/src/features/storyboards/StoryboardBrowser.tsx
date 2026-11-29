@@ -1,8 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../../api/client";
 import type { Artifact, FrameReceipt, ItemRecord, SelectionRecord, SelectionSave, ShotPlan, VersionRecord } from "../../api/generated/contracts";
-import type { StoryboardSurfaceProps, TurnSelection } from "../../api/studio";
+import { emptySelection, type StoryboardSurfaceProps, type TurnSelection } from "../../api/studio";
 import { handleSubmitEnter } from "../chat/controls";
+import { matchingStoryboardShot, versionRequestTarget } from "../chat/target";
 import { useArtifactObservations } from "../readyArtifactIndex";
 import { dependencyStatus, frameContext, readStoryboardCatalogue, selectionCommand, selectionFor, shotPlanArtifactIds, storyboardHeads, type PlanFrame, type PlanShot } from "./model";
 import "./storyboards.css";
@@ -78,6 +79,7 @@ function ProjectStoryboardBrowser({ api, projectId, version, selection: external
   const [planningEdit, setPlanningEdit] = useState("");
   const loadEpoch = useRef(0);
   const currentVersion = versions.find(value => value.version_id === versionId);
+  const selectedShotId = currentVersion ? matchingStoryboardShot(currentVersion, external?.request_target) : undefined;
   const shot = plan?.shots.find(value => value.shot_id === active?.shotId);
   const frame = shot?.frames.find(value => value.frame_id === active?.frameId);
   const record = currentVersion && shot && frame ? selectionFor(records, currentVersion, shot.shot_id, frame.frame_id) : undefined;
@@ -268,15 +270,23 @@ function ProjectStoryboardBrowser({ api, projectId, version, selection: external
     return frameContext(currentVersion, planShot, planFrame, image, receipt && job ? { receipt, job } : undefined);
   }
 
-  function selectFrame(planShot: PlanShot, planFrame: PlanFrame) {
-    if (!currentVersion) return;
-    setActive({ shotId: planShot.shot_id, frameId: planFrame.frame_id });
+  function navigate(next: VersionRecord, selection: TurnSelection, panel: typeof active = null) {
+    setActive(panel);
     setCandidate(undefined);
     setCandidateId("");
     setPlanningEdit("");
-    const selection = context(planShot, planFrame);
-    if (onNavigate) onNavigate(currentVersion, selection);
+    if (onNavigate) onNavigate(next, selection);
     else onContextChange(selection);
+  }
+
+  function selectBoardOrShot(next: VersionRecord, shotId?: string) {
+    navigate(next, { ...emptySelection(), item_id: next.item_id, version_id: next.version_id,
+      view_mode: "keyframes", request_target: versionRequestTarget(next, "storyboard", shotId) });
+  }
+
+  function selectFrame(planShot: PlanShot, planFrame: PlanFrame) {
+    if (!currentVersion) return;
+    navigate(currentVersion, context(planShot, planFrame), { shotId: planShot.shot_id, frameId: planFrame.frame_id });
   }
 
   async function inspectCandidate() {
@@ -349,11 +359,19 @@ function ProjectStoryboardBrowser({ api, projectId, version, selection: external
     {loading && <p role="status">Loading catalogue and owner selections…</p>}
     {!loading && !versions.length && !error && <p>No published storyboards. Ask for a plan. Browsing does not build one.</p>}
     <label className="sb-label">Published version
-      <select aria-label="Storyboard version" value={versionId} disabled={busy || Boolean(pending)} onChange={event => { setError(""); setVersionId(event.target.value); }}>
+      <select aria-label="Storyboard version" value={versionId} disabled={busy || Boolean(pending)} onChange={event => {
+        const next = versions.find(value => value.version_id === event.target.value);
+        if (!next) return;
+        setError("");
+        setVersionId(next.version_id);
+        selectBoardOrShot(next);
+      }}>
         {!versionId && <option value="">Choose a storyboard</option>}
         {versions.map(value => <option key={value.version_id} value={value.version_id}>{value.name} · {value.version_id}</option>)}
       </select>
     </label>
+    <button className="sb-open-board" type="button" disabled={!currentVersion || busy || Boolean(pending)}
+      onClick={() => currentVersion && selectBoardOrShot(currentVersion)}>Open storyboard in Review</button>
     {currentVersion && <p className="sb-meta">{currentVersion.item_id}<br />Version {currentVersion.version_id}<br />Source {currentVersion.source_commit.slice(0, 12)}</p>}
     {(planLoading || artifactLoading) && <p role="status">Loading plan and image metadata…</p>}
     <div className="sb-scroll">
@@ -366,7 +384,10 @@ function ProjectStoryboardBrowser({ api, projectId, version, selection: external
         </details>
         {plan.unresolved.length > 0 && <details open><summary>Unresolved inputs ({plan.unresolved.length})</summary><ul>{plan.unresolved.map((value, index) => <li key={index}>{value}</li>)}</ul></details>}
         <ol className="sb-shots">{plan.shots.map((planShot, index) => <li key={planShot.shot_id} className="sb-shot">
-          <h3 ref={externalTarget?.versionId === versionId && externalTarget.shotId === planShot.shot_id ? shotHeading : null} tabIndex={-1}>{index + 1}. {planShot.shot_id}</h3><p>{planShot.intent}</p>
+          <h3 ref={externalTarget?.versionId === versionId && externalTarget.shotId === planShot.shot_id ? shotHeading : null} tabIndex={-1}>
+            <button type="button" className="sb-shot-trigger" aria-pressed={(selectedShotId ?? active?.shotId) === planShot.shot_id}
+              disabled={!currentVersion || busy || Boolean(pending)} onClick={() => currentVersion && selectBoardOrShot(currentVersion, planShot.shot_id)}>{index + 1}. {planShot.shot_id}</button>
+          </h3><p>{planShot.intent}</p>
           <p className="sb-meta">Planned assets: {planShot.planned_assets === undefined ? "Not recorded" :
             planShot.planned_assets.map(pin => `${pin.item_id} / ${pin.version_id}`).join(", ") || "None declared"}</p>
           <details open><summary>Camera, motion and timing</summary>

@@ -163,6 +163,10 @@ Validate the complete publication with `document_kind: publication_submit` befor
 never an HTML/SVG/Markdown viewer. Workspace file links are not browser URLs.
 Honour host `request_target`, `reference_versions` and `execution_scope`.
 For requested model inference use `prepare_image_generation` then `submit_generation`.
+For panel prompts on `comfy-image-1`, follow the `image-generation` skill's FLUX.2
+prompting craft: write subject-first prompts in positive terms, repeat the verbatim
+character block, keep the seed fixed for targeted corrections and pass the approved
+anchor frame as `image 1`.
 Omit preparation `project_id`/`generation_task_id` because the host binds them.
 Omit width/height/steps to use capability recipe defaults unless the user requested
 valid multiple-of-16 dimensions within `max_pixels`. Wait for admitted jobs with

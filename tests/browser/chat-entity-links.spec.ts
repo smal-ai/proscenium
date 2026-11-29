@@ -189,6 +189,67 @@ test("an Assets selection supersedes a pending Copilot citation without changing
   } finally { release.release(); }
 });
 
+test("Changing empty Review to Animation supersedes a pending Copilot publication citation", async ({ page, baseURL }) => {
+  const studio = new StudioFixture(page, baseURL!);
+  prepare(studio);
+  const started = deferred(), release = deferred();
+  let holdNextRead = false;
+  // Let the late response reach the client even after the navigation signal aborts.
+  await page.addInitScript(path => {
+    const fetch = window.fetch;
+    let aborts = 0;
+    window.fetch = (input, init) => {
+      if (typeof input === "string" && input.startsWith(`${path}?`) && init?.signal) {
+        init.signal.addEventListener("abort", () => { document.documentElement.dataset.versionAborts = String(++aborts); });
+        return fetch(input, { ...init, signal: undefined });
+      }
+      return fetch(input, init);
+    };
+  }, versionPath);
+  await studio.install({ savedLayout: true, routes: [{ path: versionPath, handler: async route => {
+    if (holdNextRead) {
+      holdNextRead = false;
+      started.release();
+      await release.promise;
+    }
+    await route.fulfill({ json: pageOf(studio.versionRecords) });
+  } }] });
+  try {
+    await studio.open(); await studio.ready();
+    const workspace = page.getByRole("main", { name: "Review workspace" });
+    const empty = workspace.getByRole("heading", { name: "Choose a published item", exact: true });
+    const animation = workspace.getByRole("button", { name: "Animation", exact: true });
+    const target = page.locator(".target-bar-label");
+    await expect(empty).toBeVisible();
+    await expect(page.getByRole("button", { name: "Chat focus", exact: true })).toHaveAttribute("aria-pressed", "false");
+    // Hide Assets so its independent catalogue reads cannot consume the held lookup.
+    await page.getByRole("navigation", { name: "Navigator tabs" }).getByRole("button", { name: "Shots", exact: true }).click();
+    studio.emit("assistant.completed", { message_id: "slow-version-empty-review", text: `Open ${versionId}.` });
+    const citation = page.locator(".assistant-message").getByRole("button", { name: `${itemName} · v2`, exact: true });
+    await expect(citation).toBeVisible();
+    holdNextRead = true;
+    await citation.click();
+    await started.promise;
+
+    const html = page.locator("html");
+    const before = Number(await html.getAttribute("data-version-aborts") ?? 0);
+    await expect(animation).toHaveAttribute("aria-pressed", "false");
+    await animation.click();
+    await expect(animation).toHaveAttribute("aria-pressed", "true");
+    await expect(target).toHaveText("Target: Project");
+    await expect(html).toHaveAttribute("data-version-aborts", String(before + 1));
+    const response = page.waitForResponse(response => new URL(response.url()).pathname === versionPath);
+    release.release();
+    await (await response).finished();
+
+    await expect(empty).toBeVisible();
+    await expect(animation).toHaveAttribute("aria-pressed", "true");
+    await expect(target).toHaveText("Target: Project");
+    await expect(workspace.getByRole("heading", { name: `${itemName} published v2`, exact: true })).toHaveCount(0);
+    studio.assertHermetic();
+  } finally { release.release(); }
+});
+
 for (const surface of ["Outliner", "View latest"] as const) for (const newer of [surface, "Copilot"] as const) {
   test(`the newer ${newer} click wins when ${surface} and Copilot are both waiting for reads`, async ({ page, baseURL }) => {
     const studio = new StudioFixture(page, baseURL!);

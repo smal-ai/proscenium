@@ -36,6 +36,11 @@ export function versionRequestTarget(version: VersionRef, itemKind?: ItemRecord[
   return itemKind === "storyboard" && shotId ? { kind: "shot", storyboard_version: ref, shot_id: shotId } : { kind: "item", version: ref };
 }
 
+export function matchingStoryboardShot(version: VersionRef, target?: RequestTarget | null): string | undefined {
+  if (target?.kind === "shot" && target.storyboard_version.item_id === version.item_id
+    && target.storyboard_version.version_id === version.version_id) return target.shot_id;
+}
+
 export function resolveTarget(target: DraftTarget, selection: TurnSelection, items: ItemRecord[] = []): RequestTarget | null {
   if (target !== "current_view") return structuredClone(target);
   const itemKind = items.find(item => item.item_id === selection.item_id)?.kind

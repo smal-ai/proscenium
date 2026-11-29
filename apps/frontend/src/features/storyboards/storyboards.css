@@ -10,6 +10,7 @@
 .sb-header { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; border-bottom: 1px solid #363a42; }
 .sb-label { display: flex; flex-direction: column; gap: 4px; margin: 8px 12px; }
 .sb-label select, .sb-label input, .sb-label textarea { width: 100%; }
+.sb-open-board { align-self: flex-start; margin: 0 12px 4px; }
 .sb-label textarea { min-height: 64px; resize: vertical; }
 .sb-browser > .sb-meta, .sb-browser > p, .sb-browser > .sb-error, .sb-browser > .sb-notice { margin: 6px 12px; }
 .sb-meta { font-size: 12px; color: #bac0cc; overflow-wrap: anywhere; }
@@ -18,6 +19,8 @@
 .sb-browser ul { padding-left: 18px; }
 .sb-shots, .sb-frames { padding: 0; margin: 0; list-style: none; }
 .sb-shot { border-top: 1px solid #363a42; padding: 8px 0; }
+.sb-browser .sb-shot-trigger { font-weight: 600; }
+.sb-shot-trigger[aria-pressed="true"] { border-color: #b7c8ff; background: #2a3244; }
 .sb-frames { display: grid; gap: 10px; }
 .sb-frame { display: flex; flex-direction: column; gap: 6px; width: 100%; text-align: left; }
 .sb-frame[aria-pressed="true"] { border-color: #b7c8ff; background: #2a3244; }
