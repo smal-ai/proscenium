@@ -2,7 +2,7 @@ import { Component, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffec
 import { Bookmark, Camera as CameraIcon, ChevronLeft, ChevronRight, Download, Info, MapPin, Pause, PenLine, Play, X } from "lucide-react";
 import type { AnnotationSnapshot, Artifact, Camera, FrameAvailability, FrameMap, FrameRange, FrameReceipt, FrameTarget, JobRecord, Markup, PreviewSegment, ProxyMapping, SpatialHit, VersionRecord } from "../../api/generated/contracts";
 import { emptySelection, type ContextPreparer, type ReviewSurfaceProps, type TurnSelection } from "../../api/studio";
-import { versionRequestTarget } from "../chat/target";
+import { matchingStoryboardShot, versionRequestTarget } from "../chat/target";
 import { seedReadyArtifacts, useArtifactObservations } from "../readyArtifactIndex";
 import { AnnotationEditor } from "./AnnotationEditor";
 import { AnnotationsDrawer, draftFromSnapshot, mergeHydratedDrafts, mergeItemAnnotations, resolveAnnotationEntry, type AnnotationEntry } from "./AnnotationsDrawer";
@@ -59,13 +59,13 @@ class MediaBoundary extends Component<{children: ReactNode; onError?: (message: 
 }
 
 export const ReviewWorkspace = memo(function ReviewWorkspace(props: ReviewSurfaceProps) {
-  // A new explicit version selection resets the surface. Receipt refreshes do not.
+  // An exact version change or deliberate board/shot selection resets media. Receipt refreshes do not.
   const readyArtifacts = useRef(new Map<string, Artifact>());
   const readiness = useArtifactObservations(props.projectId, props.retainedArtifacts, props.inspectedArtifactSummary);
-  return <Workspace key={`${props.projectId}:${props.version?.version_id ?? "none"}`} {...props} readyArtifacts={readyArtifacts.current} readiness={readiness}/>;
+  return <Workspace key={`${props.projectId}:${props.version?.version_id ?? "none"}:${props.storyboardNavigationRevision ?? "default"}`} {...props} readyArtifacts={readyArtifacts.current} readiness={readiness}/>;
 });
 
-function Workspace({visible: surfaceVisible = true, api, projectId, version: suppliedVersion, inspectedArtifact, inspectedArtifactSummary, onClearArtifact, jobs, retainedArtifacts, refreshRevision, annotationRevision, selection: external, onNavigate, onContextChange, onContextPreparer, onQueue, readyArtifacts, readiness}: ReviewSurfaceProps & {readyArtifacts: Map<string, Artifact>; readiness: ReturnType<typeof useArtifactObservations>}) {
+function Workspace({visible: surfaceVisible = true, api, projectId, version: suppliedVersion, inspectedArtifact, inspectedArtifactSummary, onClearArtifact, jobs, retainedArtifacts, refreshRevision, annotationRevision, selection: external, storyboardNavigationRevision, onNavigate, onContextChange, onContextPreparer, onQueue, readyArtifacts, readiness}: ReviewSurfaceProps & {readyArtifacts: Map<string, Artifact>; readiness: ReturnType<typeof useArtifactObservations>}) {
   const visible = surfaceVisible && !inspectedArtifact;
   const [refreshedVersion, setRefreshedVersion] = useState<VersionRecord | null>(null);
   const [itemVersions, setItemVersions] = useState<VersionRecord[]>([]);
@@ -161,8 +161,11 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
   const captureLatch = useRef(false);
   const bindCapture = useCallback((capture: ProxyCapture | null) => {captureHandler.current = capture; setProxyReady(!!capture);}, []);
   const captureKey = `${projectId}:${version?.version_id}`;
-  const initialised = useRef(false);
-  const autoRecoveredInterrupted = useRef(false);
+  const externalShotId = version?.kind === "storyboard" ? matchingStoryboardShot(version, external?.request_target) : undefined;
+  const explicitStoryboardSelection = storyboardNavigationRevision !== undefined;
+  // An explicitly selected board or unrendered shot is itself the context, not another shot's first panel.
+  const initialised = useRef(explicitStoryboardSelection || Boolean(externalShotId && !external?.target));
+  const autoRecoveredInterrupted = useRef(explicitStoryboardSelection);
   const emittedPrimary = useRef("");
   const externalPrimary = JSON.stringify({target: external?.target ?? null, annotation: external?.annotations.map(a => [a.annotation_id,a.saved_revision]) ?? []});
   const choice = useReviewSelection();
@@ -198,6 +201,9 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
   const currentSegments=useMemo(()=>segments.filter(s=>!reviewJobId||s.job_id===reviewJobId),[segments,reviewJobId]);
   const availability=availabilityByJob[reviewJobId ?? ""] ?? null;
   const jobTerminal = activeJob ? ["succeeded", "failed", "cancelled"].includes(activeJob.state) : false;
+  const emptyImageMessage = activeJob?.render_spec && !jobTerminal ? `Frame ${requestedFrame} pending. No ready review image yet.`
+    : !target && storyboardTargets.length ? "No panel selected. Choose a panel in Shots to review its image."
+    : "No ready review image. Rendering is an explicit Queue request.";
   const clearPresentation = useCallback(() => setCaptureReady(false), []);
   const stopPlayAll = useCallback(() => {
     setPlayAll(false);
@@ -622,13 +628,17 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
   const draftContext = draft ? annotationContext(spatialUnavailable
     ? {...draft.annotation, spatial_hits: [], spatial_status: "unavailable"}
     : draft.annotation, version?.kind) : null;
+  // A presented frame's null shot ID is board-wide. A selected pass also replaces
+  // the previous shot pin while it has no output to present.
+  const viewedShotId = target ? target.shot_id : selectedJobId ? null : externalShotId;
+  const requestTarget = version ? versionRequestTarget(version, version.kind, mode === "3d_inspection" ? null : viewedShotId) : undefined;
   const context: TurnSelection = inspectedArtifact ? {...emptySelection(), request_target: {kind: "project"}, attachments: !inspectedUnavailable && liveInspectedArtifact?.kind === "image" ? [{artifact_id: inspectedArtifact.artifact_id, role: "reference"}] : []} : draft && draftContext ? {...draftContext, annotations: draft.state === "saved" && !spatialUnavailable ? draftContext.annotations : [],
     // A local capture has no stable artefact ID until the outbox uploads it.
     target: hasServerTarget ? draftContext.target : null,
     attachments: draft.state === "saved" ? draftContext.attachments : hasServerTarget ? [{artifact_id: draft.annotation.target.artifact_id, role: cleanTargetRole(draft.annotation.target)}] : []}
-    : unmappedVideoPlayback ? unmappedVideoContext(version)
+    : unmappedVideoPlayback ? {...unmappedVideoContext(version), request_target: requestTarget}
     : {...emptySelection(), item_id: version?.item_id ?? null, version_id: version?.version_id ?? null,
-    request_target: version ? versionRequestTarget(version, version.kind, mode === "3d_inspection" ? null : target?.shot_id) : undefined,
+    request_target: requestTarget,
     view_mode: mode, target: mode === "3d_inspection" || !readyToCapture ? null : target,
     camera: mode === "3d_inspection" ? camera : targetCamera, selected_objects: selected,
     range: mode === "3d_inspection" && activeMapping ? {start: activeMapping.sample_frame, end: activeMapping.sample_frame} : range,
@@ -1337,7 +1347,7 @@ function Workspace({visible: surfaceVisible = true, api, projectId, version: sup
           setTarget(pinned);setCaptureReady(true);await startDraft(pinned);
          }}/> : directVideo ? <ReviewVideo key={directVideo.artifact_id} visible={visible} url={mediaUrl(projectId, directVideo.artifact_id)} label={`Published video ${directVideo.artifact_id}`}/>
            : <ProgressivePlayer visible={visible} key={reviewJobId} projectId={projectId} version={version} frames={currentFrames} segments={currentSegments} availability={availability} expectedEndFrame={availability?.source_range.end ?? activeJob?.render_spec?.frames.end} jobTerminal={jobTerminal} requestedFrame={requestedFrame} seekNonce={seekNonce} nextPassSegment={nextPassSegment} playing={playing} onPlaying={setPlaying} onPresented={present} onUnpresented={clearPresentation} onPlaybackStopped={stopPlayAll} onEndedPass={advancePlayAll} completionMessage={playAll ? "Full animation playback complete" : "Playback complete"}/>
-           : target && !targetUnavailable ? <div className="review-image"><DecodedReviewImage visible={visible} projectId={projectId} target={target} onReadiness={setDecodedImage} onFailure={imageFailure}/></div> : <div className="viewer-empty">{activeJob?.render_spec && !jobTerminal ? `Frame ${requestedFrame} pending. No ready review image yet.` : "No ready review image. Rendering is an explicit Queue request."}</div>}
+           : target && !targetUnavailable ? <div className="review-image"><DecodedReviewImage visible={visible} projectId={projectId} target={target} onReadiness={setDecodedImage} onFailure={imageFailure}/></div> : <div className="viewer-empty">{emptyImageMessage}</div>}
     {show2DEditor ? null : draft && isSpatialDraft ? (
       <SpatialPinDock {...placementProps} draft={draft} proxyUnavailableReason={proxyUnavailableReason} controller={spatialController} onClose={closeDraft} onDiscard={discardActiveDraft} resolveDiscardBaseline={resolveDiscardBaseline}/>
     ) : (

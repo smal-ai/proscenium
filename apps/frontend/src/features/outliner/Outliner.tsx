@@ -13,7 +13,7 @@ type BranchProps = NavigationProps & {
   latestPerItem: boolean;
   readKey: string;
   restart: () => void;
-  focusRoot: (root: FocusedRoot) => void;
+  focusRoot: (root: FocusedRoot, signal: AbortSignal) => void;
   overlays: NodeOverlays;
 };
 const names: Record<RelationshipRelation, string> = {
@@ -164,6 +164,9 @@ function RelationshipRow({ endpoint, summary: recorded, board, path, evidence, n
   const summary = recorded && overlayNode(recorded, props.overlays, nodeReadOrder);
   const childPath = extendPath(path, endpoint);
   const root = endpoint.kind === "version" || endpoint.kind === "shot" ? endpoint : null;
+  const focusLookup = useRef<AbortController>(null);
+  const key = endpointKey(endpoint);
+  useLayoutEffect(() => () => focusLookup.current?.abort(), [key, props.visible]);
   const canExpand = Boolean(root && childPath);
   const toggle = canExpand ? () => setExpanded(open => !open) : undefined;
   const label = nodeLabel(endpoint, summary);
@@ -182,7 +185,11 @@ function RelationshipRow({ endpoint, summary: recorded, board, path, evidence, n
       </div>
       {(action || root) && <div className="relationship-actions">
         {action && summary && <NodeAction {...props} node={summary} />}
-        {root && <button type="button" onClick={() => props.focusRoot({ endpoint: root, summary, board })}>Focus in Outliner</button>}
+        {root && <button type="button" onClick={() => {
+          focusLookup.current?.abort();
+          focusLookup.current = new AbortController();
+          props.focusRoot({ endpoint: root, summary, board }, focusLookup.current.signal);
+        }}>Focus in Outliner</button>}
       </div>}
     </div>
     {expanded && root && childPath && <RelationshipBranch {...props} root={root} path={childPath} />}
@@ -283,7 +290,7 @@ function RelationshipBranch({ root, path, initial, viewing, top, ...props }: Bra
     {top && <div className="relationship-root-identity">
       <h3 tabIndex={-1} data-root-heading>{nodeLabel(root, summary)}</h3>
       <NodeMetadata endpoint={root} summary={summary} board={boardFor(root) ?? overlay(initial?.board)} viewing={viewing} badges={Boolean(rootSummary)} />
-      {action && summary && !viewing && <div className="relationship-actions"><NodeAction {...props} node={summary} /></div>}
+      {action && summary && (!viewing || root.kind === "shot") && <div className="relationship-actions"><NodeAction {...props} node={summary} /></div>}
     </div>}
     {busy && <p role="status">Reading relationships…</p>}
     {failure && <div role="alert" className="relationship-notice">
@@ -296,11 +303,16 @@ function RelationshipBranch({ root, path, initial, viewing, top, ...props }: Bra
   </div>;
 }
 
-function RootPicker({ api, projectId, items, hydrated, visible, readKey, onPick }: Pick<OutlinerSurfaceProps, "api" | "projectId" | "items" | "hydrated" | "visible"> & {
-  readKey: string; onPick: (version: VersionRecord | null) => void;
+function RootPicker({ api, projectId, items, hydrated, visible, focused, readKey, onPick }: Pick<OutlinerSurfaceProps, "api" | "projectId" | "items" | "hydrated" | "visible"> & {
+  focused: RelationshipRoot | null; readKey: string; onPick: (version: VersionRecord) => void;
 }) {
-  const [item, setItem] = useState("");
-  const [version, setVersion] = useState("");
+  // An item choice is provisional until the owner picks an exact version. Any
+  // committed root change, including Focus or Back, ends that interim choice.
+  const [draftItem, setDraftItem] = useState<{ root: RelationshipRoot | null; itemId: string }>();
+  if (draftItem && draftItem.root !== focused) setDraftItem(undefined);
+  const pin = focused ? rootRef(focused) : null;
+  const item = draftItem?.itemId ?? pin?.item_id ?? "";
+  const version = draftItem ? "" : pin?.version_id ?? "";
   const published = items.filter(value => value.current_version_id);
   const itemId = published.some(value => value.item_id === item) ? item : "";
   const key = JSON.stringify([itemId, readKey]);
@@ -317,7 +329,7 @@ function RootPicker({ api, projectId, items, hydrated, visible, readKey, onPick 
 
   if (!published.length) return <p>{hydrated ? "No published versions in this project to navigate." : "Loading published items…"}</p>;
   return <div className="relationship-picker">
-    <label>Published item<select value={itemId} onChange={event => { setItem(event.target.value); setVersion(""); onPick(null); }}>
+    <label>Published item<select value={itemId} onChange={event => setDraftItem({ root: focused, itemId: event.target.value })}>
       <option value="">Choose an item</option>
       {published.map(value => <option key={value.item_id} value={value.item_id}>{value.name} ({value.kind})</option>)}
     </select></label>
@@ -325,8 +337,10 @@ function RootPicker({ api, projectId, items, hydrated, visible, readKey, onPick 
       {!current && <p role="status">Reading exact published versions…</p>}
       {current?.error && <p role="alert">Could not read published versions. {current.error}</p>}
       {current?.versions && <label>Exact published version<select value={version} onChange={event => {
-        setVersion(event.target.value);
-        onPick(current.versions?.find(candidate => candidate.version_id === event.target.value) ?? null);
+        const record = current.versions?.find(candidate => candidate.version_id === event.target.value);
+        if (!record) return;
+        setDraftItem(undefined);
+        onPick(record);
       }}>
         <option value="">Choose a version</option>
         {current.versions.map(value => <option key={value.version_id} value={value.version_id}>{value.name} · {value.version_id}</option>)}
@@ -335,15 +349,12 @@ function RootPicker({ api, projectId, items, hydrated, visible, readKey, onPick 
   </div>;
 }
 
-function RelationshipTree({ focused, viewing, home, ...props }: BranchProps & {
-  focused: FocusedRoot; viewing: boolean; home: boolean;
+function RelationshipTree({ focused, viewing, ...props }: BranchProps & {
+  focused: FocusedRoot; viewing: boolean;
 }) {
   const key = endpointKey(focused.endpoint);
   const path = useMemo(() => new Set([key]), [key]);
-  return <>
-    {!home && <p>Focused in Outliner. Review is unchanged.</p>}
-    <RelationshipBranch {...props} root={focused.endpoint} initial={focused} path={path} top viewing={viewing} />
-  </>;
+  return <RelationshipBranch {...props} root={focused.endpoint} initial={focused} path={path} top viewing={viewing} />;
 }
 
 export const Outliner = memo(function Outliner(props: OutlinerSurfaceProps) {
@@ -352,6 +363,9 @@ export const Outliner = memo(function Outliner(props: OutlinerSurfaceProps) {
 
 function ProjectOutliner(props: OutlinerSurfaceProps) {
   const { connection, version } = props;
+  const versionKey = viewedVersionKey(version);
+  const [traversal, setTraversal] = useState({ versionKey, key: 0 });
+  const expectedView = useRef<string>(null);
   const [reconnections, setReconnections] = useState(0);
   const previousConnection = useRef(connection);
   const live = useNodeOverlays(props, reconnections);
@@ -359,18 +373,46 @@ function ProjectOutliner(props: OutlinerSurfaceProps) {
     if (previousConnection.current !== "Connected" && connection === "Connected") setReconnections(count => count + 1);
     previousConnection.current = connection;
   }, [connection]);
-  // Changing the viewed version resets traversal, not project-local live overlays.
-  return <OutlinerRoot key={JSON.stringify([version?.item_id, version?.version_id])} {...props} {...live} reconnections={reconnections} />;
+  // Only an external version change resets traversal. The expected pin belongs
+  // to the same commit as the local navigation, never to a later external open.
+  if (traversal.versionKey !== versionKey) {
+    setTraversal({ versionKey, key: traversal.key + Number(expectedView.current !== versionKey) });
+  }
+  useLayoutEffect(() => { expectedView.current = null; });
+  return <OutlinerRoot key={traversal.key} {...props} {...live} reconnections={reconnections} onFollowRoot={(record, root) => {
+    expectedView.current = viewedVersionKey(record);
+    if (root.kind === "shot" && props.onSelectShot) props.onSelectShot(record, root.shot_id);
+    else props.onOpenVersion(record);
+  }} />;
 }
 
-function OutlinerRoot({ overlays, selectionError, reconnections, ...props }: OutlinerSurfaceProps & { overlays: NodeOverlays; selectionError: boolean; reconnections: number }) {
-  const { version, topologyRevision, visible } = props;
+function viewedVersionKey(version: VersionRecord | null) {
+  return JSON.stringify([version?.item_id, version?.version_id]);
+}
+
+function OutlinerRoot({ overlays, selectionError, reconnections, onFollowRoot, ...props }: OutlinerSurfaceProps & {
+  overlays: NodeOverlays; selectionError: boolean; reconnections: number; onFollowRoot: (record: VersionRecord, root: RelationshipRoot) => void;
+}) {
+  const { api, projectId, version, topologyRevision, visible, reviewNavigationEpoch = 0, onBeginNavigation, isCurrentReviewNavigation } = props;
   const [direction, setDirection] = useState<RelationshipDirection>("uses");
   const [latestPerItem, setLatestPerItem] = useState(true);
+  const [showPicker] = useState(!version);
   const [history, setHistory] = useState<FocusedRoot[]>([]);
   const [revision, setRevision] = useState(0);
+  const [navigationError, setNavigationError] = useState<{ epoch: number; text: string }>();
+  const action = useRef<{ controller: AbortController; epoch: number }>(null);
   const panel = useRef<HTMLElement>(null);
   const focusHeading = useRef(false);
+  useLayoutEffect(() => {
+    setNavigationError(undefined);
+    return () => { action.current?.controller.abort(); action.current = null; };
+  }, [api, projectId, visible]);
+  useLayoutEffect(() => {
+    if (action.current && reviewNavigationEpoch > action.current.epoch) {
+      action.current.controller.abort();
+      action.current = null;
+    }
+  }, [reviewNavigationEpoch]);
   useLayoutEffect(() => {
     if (!focusHeading.current) return;
     focusHeading.current = false;
@@ -378,15 +420,53 @@ function OutlinerRoot({ overlays, selectionError, reconnections, ...props }: Out
   }, [history]);
 
   const focused = history.at(-1) ?? (version ? versionSeed(version) : null);
+  const trail = history.length ? history : focused ? [focused] : [];
   const restart = () => setRevision(value => value + 1);
   const readKey = JSON.stringify([topologyRevision, reconnections, revision]);
-  const viewing = Boolean(version && focused?.endpoint.kind === "version" && focused.endpoint.ref.version_id === version.version_id);
+  const pin = focused && rootRef(focused.endpoint);
+  const viewing = Boolean(version && pin?.item_id === version.item_id && pin.version_id === version.version_id
+    && (focused?.endpoint.kind === "version" ? !props.viewedShotId : focused?.endpoint.shot_id === props.viewedShotId));
+
+  async function navigateRoot(next: FocusedRoot[], picked?: VersionRecord, rowSignal?: AbortSignal) {
+    const root = next.at(-1)?.endpoint;
+    if (!root || !visible) return;
+    action.current?.controller.abort();
+    const pending = { controller: new AbortController(), epoch: onBeginNavigation?.() ?? reviewNavigationEpoch };
+    action.current = pending;
+    const lifetime = rowSignal ? AbortSignal.any([pending.controller.signal, rowSignal]) : pending.controller.signal;
+    const signal = boundedSignal(lifetime);
+    const isCurrent = () => action.current === pending && !lifetime.aborted
+      && (isCurrentReviewNavigation?.(pending.epoch) ?? true);
+    const { item_id, version_id } = rootRef(root);
+    setNavigationError(undefined);
+    try {
+      const record = picked ?? (await readVersions(api, projectId, item_id, signal, version_id))[0];
+      if (!isCurrent()) return;
+      signal.throwIfAborted();
+      if (!record || (root.kind === "shot" && record.kind !== "storyboard")) {
+        setNavigationError({ epoch: pending.epoch, text: `Exact publication ${version_id} is unavailable. No other version was opened.` });
+        return;
+      }
+      focusHeading.current = true;
+      setHistory(next);
+      onFollowRoot(record, root);
+    } catch (error) {
+      if (isCurrent()) setNavigationError({ epoch: pending.epoch, text: `Could not open exact publication ${version_id}. ${readFailure(error).text}` });
+    } finally {
+      if (action.current === pending) action.current = null;
+    }
+  }
+
   return <section className="relationship-outliner" aria-label="Published Outliner" hidden={!visible} ref={panel}>
     <h2>Published relationships</h2>
     {selectionError && <p role="status">Live panel choices could not be read. Showing previously read choices.</p>}
-    {!version && <RootPicker {...props} readKey={readKey} onPick={record => setHistory(record ? [versionSeed(record)] : [])} />}
+    {navigationError?.epoch === reviewNavigationEpoch && <p role="alert" className="relationship-notice">{navigationError.text}</p>}
+    {showPicker && <RootPicker {...props} focused={focused?.endpoint ?? null} readKey={readKey} onPick={record => {
+      const next = versionSeed(record);
+      void navigateRoot(focused && endpointKey(focused.endpoint) === endpointKey(next.endpoint) ? trail : [...trail, next], record);
+    }} />}
     <div className="relationship-actions">
-      {history.length > Number(!version) && <button type="button" onClick={() => { focusHeading.current = true; setHistory(previous => previous.slice(0, -1)); }}>Back</button>}
+      {history.length > 1 && <button type="button" onClick={() => void navigateRoot(history.slice(0, -1))}>Back</button>}
       <button type="button" onClick={restart}>Refresh relationships</button>
     </div>
     {focused && <>
@@ -400,10 +480,8 @@ function OutlinerRoot({ overlays, selectionError, reconnections, ...props }: Out
           <button type="button" aria-pressed={!latestPerItem} onClick={() => setLatestPerItem(false)}>All versions</button>
         </div>}
       </div>
-      <RelationshipTree key={JSON.stringify([endpointKey(focused.endpoint), direction, latestPerItem])} {...props} overlays={overlays} focused={focused} viewing={viewing} home={history.length <= Number(!version)} direction={direction} latestPerItem={latestPerItem} readKey={readKey} restart={restart} focusRoot={next => {
-        focusHeading.current = true;
-        setHistory(previous => [...previous, next]);
-      }} />
+      <RelationshipTree key={JSON.stringify([endpointKey(focused.endpoint), direction, latestPerItem])} {...props} overlays={overlays} focused={focused} viewing={viewing} direction={direction} latestPerItem={latestPerItem} readKey={readKey} restart={restart}
+        focusRoot={(next, signal) => void navigateRoot([...trail, next], undefined, signal)} />
     </>}
   </section>;
 }

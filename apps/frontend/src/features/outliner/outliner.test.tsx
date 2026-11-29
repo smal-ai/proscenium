@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ApiClient, ApiError } from "../../api/client";
-import type { Artifact, ItemRecord, ProxyMapping, RelationshipEdge, RelationshipNodeSummary, RelationshipPage, SelectionRecord, ShotPlan } from "../../api/generated/contracts";
+import type { Artifact, ItemRecord, ProxyMapping, RelationshipEdge, RelationshipNodeSummary, RelationshipPage, SelectionRecord, ShotPlan, VersionRecord } from "../../api/generated/contracts";
 import { InspectionObjects } from "../review/InspectionObjects";
 import { recordArtifactObservation, type ArtifactObservation } from "../readyArtifactIndex";
 import { compatibleObjects, toggleObject } from "../review/state";
 import { Outliner } from "./Outliner";
-import { appendPage, coverageMessage, endpointKey, extendPath, groupEdges, readFailure, readRelationships, versionRoot } from "./model";
+import { appendPage, coverageMessage, endpointKey, extendPath, groupEdges, readFailure, readRelationships, readVersions, versionRoot } from "./model";
 import { overlayNode, panelPlanReads, panelSelections } from "./overlays";
 
 const board = { kind: "version" as const, ref: { item_id: "board", version_id: "board-v1" } };
@@ -102,6 +102,20 @@ test("the request checks exact scope and discards a late response even if transp
   const pending = readRelationships(api, "project", hero, "used_by", abort.signal);
   abort.abort();
   await assert.rejects(pending, { name: "AbortError" });
+});
+
+test("exact focus and Back lookups never substitute the catalogue head for a missing pin", async () => {
+  const head = { project_id: "project", ...hero.ref, version_id: "hero-v4" } as VersionRecord;
+  const historical = { ...head, ...hero.ref };
+  const read = (items: VersionRecord[]) => ({ call: async () => ({ items, next_cursor: null }) } as unknown as ApiClient);
+  const request = (api: ApiClient, signal: AbortSignal) => readVersions(api, head.project_id, head.item_id, signal, historical.version_id);
+  const controller = new AbortController();
+  assert.deepEqual(await request(read([head, historical]), controller.signal), [historical]);
+  assert.deepEqual(await request(read([head]), controller.signal), []);
+  await assert.rejects(request(read([{ ...historical, item_id: "wrong" }]), controller.signal), /scope mismatch/);
+  const stale = request(read([historical]), controller.signal);
+  controller.abort();
+  await assert.rejects(stale, { name: "AbortError" });
 });
 
 test("only the latest-per-item reverse scope serialises latest_per_item", async context => {

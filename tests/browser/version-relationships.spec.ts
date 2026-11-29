@@ -3,14 +3,15 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test, type Page } from "@playwright/test";
-import type { AnnotationSnapshot, Camera, ItemRecord, ProjectRecord, RelationshipDirection, RelationshipEdge, RelationshipEndpoint, RelationshipNodeSummary, RelationshipPage, RelationshipRoot, SelectionRecord, SelectionSave, ShotPlan, VersionRecord } from "../../apps/frontend/src/api";
+import type { AnnotationSnapshot, Camera, FrameAvailability, ItemRecord, JobRecord, ProjectRecord, RelationshipDirection, RelationshipEdge, RelationshipEndpoint, RelationshipNodeSummary, RelationshipPage, RelationshipRoot, SelectionRecord, SelectionSave, ShotPlan, VersionRecord } from "../../apps/frontend/src/api";
 import type { MockRoute } from "./fixtures";
-import { base, deferred, pageOf, project, projectId, retained, snapshot, StudioFixture, version } from "./studio-fixture";
+import { base, deferred, job, pageOf, project, projectId, retained, snapshot, StudioFixture, version } from "./studio-fixture";
 
 const graphPath = new RegExp(`${base}/versions/[^/]+/relationships$`);
 const navigator = (page: Page) => page.getByRole("complementary", { name: "Navigator", exact: true });
 const outliner = (page: Page) => navigator(page).getByRole("region", { name: "Published Outliner" });
 const review = (page: Page) => page.locator("main.review-panel");
+const target = (page: Page) => page.locator(".target-bar-label");
 const graphCalls = (studio: StudioFixture) => studio.guard!.calls.filter(call => graphPath.test(call.url.split("?")[0]));
 const versionEndpoint = ({ item_id, version_id }: VersionRecord) => ({ kind: "version" as const, ref: { item_id, version_id } });
 function identity(node: RelationshipEndpoint): RelationshipEndpoint {
@@ -208,17 +209,26 @@ test("E2: historical pins, duplicate shot IDs and repeated paths stay distinct",
     ...[shared, otherScene].map(scene => ({ relation: "declared_dependency" as const, from: versionEndpoint(scene), to: versionEndpoint(hero3), details: {} })),
     { relation: "derived_from", from: versionEndpoint(hero4), to: versionEndpoint(hero3), details: {} },
   ];
-  await studio.install({ savedLayout: true, routes: [graph(studio, [...shots, secondShot], edges)] });
+  const planShot = ({ shot_id, intent }: { shot_id: string; intent: string }): ShotPlan["shots"][number] => ({
+    shot_id, intent, camera_intent: "Static", motion_beats: [], scene_version: null, source_range: null, fps: null, frames: [],
+  });
+  const plan: ShotPlan = { schema_version: "1.0", project_id: projectId, plan_id: "landing-plan", source_commit: board.source_commit,
+    brief_artifact_ids: [], asset_dependencies: [], unresolved: [], shots: [planShot(shots[0]), planShot(secondShot)] };
+  await studio.install({ savedLayout: true, shotPlan: plan, routes: [graph(studio, [...shots, secondShot], edges)] });
   studio.snapshot.items = [item(boardV2, board.version_id), item(otherBoard), item(shared, shared.version_id), item(otherScene), item(hero4, hero3.version_id)];
   await studio.open(); await studio.ready();
   await navigator(page).getByRole("button", { name: "Outliner", exact: true }).click();
   const graphPane = outliner(page);
   await graphPane.getByRole("combobox", { name: "Published item", exact: true }).selectOption("hero");
   await graphPane.getByRole("combobox", { name: "Exact published version", exact: true }).selectOption("hero-v3");
+  await expect(review(page).getByRole("heading", { name: hero3.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Asset · ${hero4.name}`);
   await expect(graphPane.getByText("No published dependencies", { exact: true })).toBeVisible();
   await expect(graphPane.locator(".relationship-root-identity")).toContainText(/Historical.*Selected/);
-  await expect(graphPane.locator(".relationship-root-identity")).not.toContainText(/Latest|Viewing/);
+  await expect(graphPane.locator(".relationship-root-identity")).toContainText("Viewing in Review");
+  await expect(graphPane.locator(".relationship-root-identity")).not.toContainText("Latest");
   await graphPane.getByRole("button", { name: "Used by", exact: true }).click();
+  await graphPane.getByRole("button", { name: "All versions", exact: true }).click();
   const tree = graphPane.getByRole("tree");
   await expect(tree.getByRole("group", { name: "Origins / Derivatives" }).getByRole("treeitem")).toContainText(/Hero v4.*Latest/);
   const landing = tree.getByRole("treeitem", { name: shared.name });
@@ -251,6 +261,10 @@ test("E2: historical pins, duplicate shot IDs and repeated paths stay distinct",
   await expect(repeatedBoard.last().getByText("No published uses of this version")).toBeVisible();
   await landing.locator(":scope > .relationship-row").getByRole("button", { name: "Focus in Outliner" }).click();
   await expect(graphPane.getByRole("heading", { name: shared.name })).toBeFocused();
+  await expect(review(page).getByRole("heading", { name: shared.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Scene · ${shared.name}`);
+  await expect(graphPane.getByRole("button", { name: "Used by", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(graphPane.getByRole("button", { name: "All versions", exact: true })).toHaveAttribute("aria-pressed", "true");
   const consumers = tree.getByRole("treeitem", { name: "Cross landing" });
   await expect(consumers).toHaveCount(2);
   const fromB = consumers.filter({ hasText: "b-v1" });
@@ -264,12 +278,36 @@ test("E2: historical pins, duplicate shot IDs and repeated paths stay distinct",
   await expect(fromB.getByRole("treeitem", { name: board.name })).toContainText("b-v1");
   await expect(fromC.getByRole("treeitem", { name: otherBoard.name })).toContainText("c-v1");
 
+  const back = graphPane.getByRole("button", { name: "Back", exact: true });
+  const usedBy = graphPane.getByRole("button", { name: "Used by", exact: true });
+  const allVersions = graphPane.getByRole("button", { name: "All versions", exact: true });
+  await fromB.locator(":scope > .relationship-row").getByRole("button", { name: "Focus in Outliner" }).click();
+  await expect(graphPane.getByRole("heading", { name: shots[0].label })).toBeFocused();
+  await expect(review(page).getByRole("heading", { name: board.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Shot · ${boardV2.name} · ${shots[0].intent}`);
+  await expect(navigator(page).getByRole("button", { name: "Outliner", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(usedBy).toHaveAttribute("aria-pressed", "true");
+  await expect(allVersions).toHaveAttribute("aria-pressed", "true");
+  // Follow something which uses this shot, then Back must restore the shot on the same board.
+  await tree.getByRole("treeitem", { name: board.name }).getByRole("button", { name: "Focus in Outliner" }).click();
+  await expect(graphPane.getByRole("heading", { name: board.name })).toBeFocused();
+  await expect(target(page)).toHaveText(`Target: Current view · Storyboard · ${boardV2.name}`);
+  await back.click();
+  await expect(graphPane.getByRole("heading", { name: shots[0].label })).toBeFocused();
+  await expect(target(page)).toHaveText(`Target: Current view · Shot · ${boardV2.name} · ${shots[0].intent}`);
+  await back.click();
+  await expect(graphPane.getByRole("heading", { name: shared.name })).toBeFocused();
+  await expect(review(page).getByRole("heading", { name: shared.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Scene · ${shared.name}`);
+
   await graphPane.getByRole("button", { name: "Uses", exact: true }).click();
   await expect(tree.getByRole("treeitem", { name: hero3.name })).toContainText(/hero-v3.*Selected/);
   await expect(tree.getByRole("treeitem", { name: hero4.name })).toHaveCount(0);
-  await graphPane.getByRole("button", { name: "Back", exact: true }).click();
+  await back.click();
   await expect(graphPane.getByRole("heading", { name: hero3.name })).toBeFocused();
-  await expect(review(page).getByText("Choose a published item", { exact: true })).toBeVisible();
+  await expect(review(page).getByRole("heading", { name: hero3.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Asset · ${hero4.name}`);
+  await expect(graphPane.getByRole("button", { name: "Uses", exact: true })).toHaveAttribute("aria-pressed", "true");
 
   await graphPane.getByRole("button", { name: "Used by", exact: true }).click();
   await tree.getByRole("treeitem", { name: shared.name }).getByRole("button", { name: "Focus in Outliner" }).click();
@@ -278,8 +316,118 @@ test("E2: historical pins, duplicate shot IDs and repeated paths stay distinct",
   await expect(navigator(page).getByRole("combobox", { name: "Storyboard version" })).toHaveValue("b-v1");
   await expect(navigator(page).getByRole("heading", { name: "1. shot-1" })).toBeFocused();
   await expect(review(page).getByRole("heading", { name: board.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Shot · ${boardV2.name} · ${shots[0].intent}`);
+  await navigator(page).getByRole("button", { name: "Outliner", exact: true }).click();
+  await expect(graphPane.getByRole("heading", { name: board.name })).toBeVisible();
+  await expect(graphPane.getByRole("button", { name: "Uses", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(back).toHaveCount(0);
   expect(studio.submissions).toEqual([]);
   studio.assertHermetic();
+});
+
+test("Outliner picker reflects Focus and Back and can reopen the same version", async ({ page, baseURL }) => {
+  const studio = new StudioFixture(page, baseURL!);
+  const [asset, , board] = studio.versionRecords;
+  const scene = version("landing", "landing-v1", "Landing", "scene");
+  studio.versionRecords.push(scene);
+  studio.snapshot.items = [item(asset), item(scene), item(board)];
+  await studio.install({ savedLayout: true, routes: [graph(studio, [], [
+    { relation: "declared_dependency", from: versionEndpoint(asset), to: versionEndpoint(scene), details: {} },
+  ])] });
+  await studio.open(); await studio.ready();
+  await navigator(page).getByRole("button", { name: "Outliner", exact: true }).click();
+  const pane = outliner(page);
+  const items = pane.getByRole("combobox", { name: "Published item", exact: true });
+  const versions = pane.getByRole("combobox", { name: "Exact published version", exact: true });
+  const back = pane.getByRole("button", { name: "Back", exact: true });
+  const expectRoot = async (record: VersionRecord) => {
+    await expect(pane.getByRole("heading", { name: record.name, exact: true })).toBeFocused();
+    await expect(review(page).getByRole("heading", { name: record.name })).toBeVisible();
+    await expect(items).toHaveValue(record.item_id);
+    await expect(versions).toHaveValue(record.version_id);
+  };
+
+  await items.selectOption(asset.item_id);
+  await versions.selectOption(asset.version_id);
+  await expectRoot(asset);
+  await items.selectOption(board.item_id);
+  await expect(versions).toHaveValue("");
+  await expect(review(page).getByRole("heading", { name: asset.name })).toBeVisible();
+  await items.selectOption(asset.item_id);
+  await expect(versions).toHaveValue("");
+  await versions.selectOption(asset.version_id);
+  await expectRoot(asset);
+  await expect(back).toHaveCount(0);
+
+  await items.selectOption(board.item_id);
+  await expect(versions).toHaveValue("");
+  await pane.getByRole("treeitem", { name: scene.name }).getByRole("button", { name: "Focus in Outliner" }).click();
+  await expectRoot(scene);
+  await back.click();
+  await expectRoot(asset);
+
+  await items.selectOption(scene.item_id);
+  await versions.selectOption(scene.version_id);
+  await expectRoot(scene);
+  await back.click();
+  await expectRoot(asset);
+  await items.selectOption(scene.item_id);
+  await versions.selectOption(scene.version_id);
+  await expectRoot(scene);
+  await expect(target(page)).toHaveText(`Target: Current view · Scene · ${scene.name}`);
+  studio.assertHermetic();
+});
+
+test("Outliner focus reports a missing pin and fences an in-flight lookup when its branch collapses", async ({ page, baseURL }) => {
+  const studio = new StudioFixture(page, baseURL!);
+  const current = studio.versionRecords[0];
+  const scene = version("landing", "landing-v1", "Landing", "scene");
+  const missing = version("hero", "hero-v3", "Historical Hero", "asset");
+  const head = version("hero", "hero-v4", "Current Hero", "asset");
+  studio.versionRecords.push(scene, missing, head);
+  studio.snapshot.items = [item(current), item(scene), item(head)];
+  const pinPath = `${base}/items/${missing.item_id}/versions`;
+  const pending = deferred();
+  let probeFocus = false;
+  let exactReads = 0;
+  await observeGraphAborts(page, pinPath);
+  await studio.install({ savedLayout: true, routes: [graph(studio, [], [
+    { relation: "declared_dependency", from: versionEndpoint(current), to: versionEndpoint(scene), details: {} },
+    { relation: "declared_dependency", from: versionEndpoint(scene), to: versionEndpoint(missing), details: {} },
+  ]), { path: pinPath, handler: async route => {
+    if (!probeFocus) return route.fulfill({ json: pageOf([head]) });
+    if (++exactReads === 1) return route.fulfill({ json: pageOf([head]) });
+    await pending.promise;
+    await route.fulfill({ json: pageOf([missing, head]) });
+  } }] });
+  await saveViewing(page, current);
+  await studio.open(); await studio.ready();
+  const pane = navigator(page);
+  await pane.getByRole("button", { name: "Outliner", exact: true }).click();
+  const graphPane = outliner(page);
+  const sceneBranch = graphPane.getByRole("button", { name: scene.name, exact: true });
+  await sceneBranch.click();
+  const focus = graphPane.getByRole("treeitem", { name: missing.name }).getByRole("button", { name: "Focus in Outliner" });
+  try {
+    await expect(focus).toBeVisible();
+    probeFocus = true;
+    await focus.click();
+    await expect(graphPane.getByRole("alert")).toHaveText(`Exact publication ${missing.version_id} is unavailable. No other version was opened.`);
+    await expect(review(page).getByRole("heading", { name: current.name })).toBeVisible();
+    const aborts = () => page.locator("html").evaluate((html, path) => (JSON.parse(html.dataset.abortedGraph ?? "[]") as string[]).filter(url => url.includes(path)).length, pinPath);
+    await focus.click();
+    await expect.poll(() => exactReads).toBe(2);
+    const beforeCollapse = await aborts();
+    await sceneBranch.click();
+    await expect.poll(aborts).toBe(beforeCollapse + 1);
+    const response = page.waitForResponse(response => new URL(response.url()).pathname === pinPath);
+    pending.release();
+    await (await response).finished();
+    await expect(graphPane.getByRole("heading", { name: current.name })).toBeVisible();
+    await expect(target(page)).toHaveText(`Target: Current view · Asset · ${current.name}`);
+    await expect(graphPane.getByRole("button", { name: "Back", exact: true })).toHaveCount(0);
+    studio.assertHermetic();
+  } finally { pending.release(); }
 });
 
 async function unlockFixtureDirectories(directory: string): Promise<void> {
@@ -355,6 +503,132 @@ test("E9: the restored Outliner shows both exact wardrobe histories", async ({ p
   studio.assertHermetic();
 });
 
+test("Shots can open the sole displayed storyboard without changing the dropdown", async ({ page, baseURL }) => {
+  const studio = new StudioFixture(page, baseURL!);
+  const [asset, , board] = studio.versionRecords;
+  studio.snapshot.items = [item(asset), item(board)];
+  await studio.install({ savedLayout: true });
+  await saveViewing(page, asset);
+  await studio.open(); await studio.ready();
+  const pane = navigator(page);
+  await pane.getByRole("button", { name: "Shots", exact: true }).click();
+  const versions = pane.getByRole("combobox", { name: "Storyboard version" });
+  await expect(versions).toHaveValue("b-v1");
+  await expect(versions.getByRole("option")).toHaveCount(1);
+  await expect(review(page).getByRole("heading", { name: asset.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Asset · ${asset.name}`);
+  await pane.getByRole("button", { name: "Open storyboard in Review", exact: true }).click();
+  await expect(review(page).getByRole("heading", { name: board.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Storyboard · ${board.name}`);
+  studio.assertHermetic();
+});
+
+test("Review board-wide passes clear a shot pin and Queue the board-wide image", async ({ page, baseURL }) => {
+  const studio = new StudioFixture(page, baseURL!);
+  const board = studio.versionRecords[2];
+  const boardRef = versionEndpoint(board).ref;
+  const wholeBoard = { target_id: "whole-board", version: boardRef, shot_id: null };
+  const image = retained("board-wide-image", "verified");
+  studio.retained.push(image);
+  const ready: JobRecord = { ...job("board-wide-generation", "succeeded"), target: wholeBoard,
+    artifact_ids: [image.artifact.artifact_id], availability: "complete" };
+  const fps = { numerator: 24, denominator: 1 };
+  const range = { start: 5, end: 5 };
+  const waiting: JobRecord = { ...job("board-wide-pending", "running"), kind: "render", target: wholeBoard,
+    expected_frames: 1, completed_frames: 0, render_spec: { intent_id: "whole-board", shot_id: null, purpose: "keyframe",
+      source_closure_digest: board.source.digest, scene_name: board.name, camera: null, frames: range, fps,
+      dimensions: { width: 1, height: 1 }, engine: "Cycles", device: "CPU", samples: 8,
+      colour_management: { view_transform: "AgX", look: "None", exposure: 0, gamma: 1 }, renderer_revision: "synthetic" } };
+  const availability: FrameAvailability = { schema_version: "1.0", project_id: projectId, job_id: waiting.job_id,
+    version_id: board.version_id, source_range: range, fps, available_ranges: [], playable_ranges: [],
+    pending_ranges: [range], failed_ranges: [], state_revision: 1 };
+  studio.snapshot.items = [item(board)];
+  studio.snapshot.jobs = [ready, waiting];
+  await studio.install({ savedLayout: true, routes: [
+    { path: `${base}/jobs/${waiting.job_id}/frames`, body: pageOf([]) },
+    { path: `${base}/jobs/${waiting.job_id}/segments`, body: pageOf([]) },
+    { path: `${base}/jobs/${waiting.job_id}/availability`, body: availability },
+  ] });
+  await studio.open(); await studio.ready();
+  const pane = navigator(page);
+  await pane.getByRole("button", { name: "Shots", exact: true }).click();
+  const shot = pane.getByRole("button", { name: "1. shot-1", exact: true });
+  const workspace = review(page);
+  const pass = workspace.getByRole("combobox", { name: "Shot / render job", exact: true });
+  const shotLabel = `Target: Current view · Shot · ${board.name} · Shot one`;
+  const boardLabel = `Target: Current view · Storyboard · ${board.name}`;
+
+  await shot.click();
+  await expect(target(page)).toHaveText(shotLabel);
+  await pass.selectOption(waiting.job_id);
+  await expect(workspace.getByText("Frame 5 pending. No ready review image yet.")).toBeVisible();
+  await expect(target(page)).toHaveText(boardLabel);
+
+  await shot.click();
+  await expect(target(page)).toHaveText(shotLabel);
+  await pass.selectOption(ready.job_id);
+  await expect(workspace.getByRole("button", { name: "Annotate presented frame" })).toBeEnabled();
+  await expect(target(page)).toHaveText(boardLabel);
+  await page.getByRole("textbox", { name: "Message Copilot" }).fill("Review the whole-board concept");
+  await page.getByRole("button", { name: "Queue message", exact: true }).click();
+  await expect.poll(() => studio.submissions.length).toBe(1);
+  expect(studio.contexts).toHaveLength(1);
+  expect(studio.contexts[0].request_target).toEqual({ kind: "item", version: boardRef });
+  expect(studio.contexts[0].target).toMatchObject({ ...boardRef, artifact_id: image.artifact.artifact_id, origin: "concept", shot_id: null });
+  studio.assertHermetic();
+});
+
+test("Shots only navigates on selection and queues an unrendered shot instead of another shot's ready panel", async ({ page, baseURL }) => {
+  const studio = new StudioFixture(page, baseURL!);
+  const asset = studio.versionRecords[0];
+  const boardA = version("board-a", "a-board-v1", "Board A", "storyboard");
+  const boardB = version("board-b", "b-v1", "Board B", "storyboard");
+  const shot = (shot_id: string): ShotPlan["shots"][number] => ({ shot_id, intent: shot_id, camera_intent: "Static",
+    motion_beats: [], scene_version: null, source_range: null, fps: null, frames: [] });
+  const readyShot = { ...shot("with-panel"), frames: [{ frame_id: "start", role: "start", composition: "A ready panel in another shot",
+    artifact_id: "verified", state: "available", owner_selected: false }] } as const;
+  const plan: ShotPlan = { schema_version: "1.0", project_id: projectId, plan_id: "board-b-plan", source_commit: boardB.source_commit,
+    brief_artifact_ids: [], asset_dependencies: [], unresolved: [], shots: [{ ...readyShot, frames: [...readyShot.frames] }, shot("unrendered")] };
+  studio.versionRecords = [asset, boardA, boardB];
+  studio.snapshot.items = [item(asset), item(boardA), item(boardB)];
+  await studio.install({ savedLayout: true, shotPlan: plan, routes: [
+    { path: `${base}/versions/${boardA.version_id}/shot-plan`, body: { ...plan, plan_id: "board-a-plan", shots: [shot("opening")] } },
+  ] });
+  await saveViewing(page, asset);
+  await studio.open(); await studio.ready();
+  const pane = navigator(page);
+  await pane.getByRole("button", { name: "Shots", exact: true }).click();
+  const versions = pane.getByRole("combobox", { name: "Storyboard version" });
+  await expect(versions).toHaveValue(boardA.version_id);
+  await expect(pane.getByRole("heading", { name: "1. opening", exact: true })).toBeVisible();
+  await expect(review(page).getByRole("heading", { name: asset.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Asset · ${asset.name}`);
+
+  await versions.selectOption(boardB.version_id);
+  await expect(review(page).getByRole("heading", { name: boardB.name })).toBeVisible();
+  const unrendered = pane.getByRole("heading", { name: "2. unrendered", exact: true }).getByRole("button");
+  await expect(pane.getByAltText("start: A ready panel in another shot")).toBeVisible();
+  const noPanel = review(page).getByText("No panel selected. Choose a panel in Shots to review its image.", { exact: true });
+  await expect(noPanel).toBeVisible();
+  await expect(target(page)).toHaveText("Target: Current view · Storyboard · Board B");
+  await pane.getByRole("button", { name: /start · start/ }).click();
+  await expect(target(page)).toHaveText("Target: Current view · Shot · Board B · with-panel");
+  await unrendered.click();
+  await expect(unrendered).toHaveAttribute("aria-pressed", "true");
+  await expect(pane.getByRole("button", { name: "Queue plan edit" })).toHaveCount(0);
+  await expect(noPanel).toBeVisible();
+  await expect(target(page)).toHaveText("Target: Current view · Shot · Board B · unrendered");
+
+  await page.getByRole("textbox", { name: "Message Copilot" }).fill("Develop only the unrendered shot");
+  await page.getByRole("button", { name: "Queue message", exact: true }).click();
+  await expect.poll(() => studio.submissions.length).toBe(1);
+  expect(studio.contexts).toHaveLength(1);
+  expect(studio.contexts[0]).toMatchObject({ item_id: boardB.item_id, version_id: boardB.version_id, target: null,
+    request_target: { kind: "shot", storyboard_version: versionEndpoint(boardB).ref, shot_id: "unrendered" } });
+  await expect(target(page)).toHaveText("Target: Current view · Shot · Board B · unrendered");
+  studio.assertHermetic();
+});
+
 test("E3: shot intent stays separate from binding, board references and owner panel choices", async ({ page, baseURL }) => {
   const studio = new StudioFixture(page, baseURL!);
   const board = studio.versionRecords.find(record => record.version_id === "b-v1")!;
@@ -402,9 +676,12 @@ test("E3: shot intent stays separate from binding, board references and owner pa
   await expect(shots.getByText("Planned assets: None declared", { exact: true })).toBeVisible();
   await expect(shots.getByText("owner_selected: yes", { exact: true })).toBeVisible();
   await versions.selectOption(newer.version_id);
+  await expect(review(page).getByRole("heading", { name: newer.name })).toBeVisible();
+  await expect(target(page)).toHaveText(`Target: Current view · Storyboard · ${newer.name}`);
   await expect(shots.getByText("owner_selected: no", { exact: true })).toBeVisible();
   await expect(shots.getByText("owner_selected: yes", { exact: true })).toHaveCount(0);
 
+  await versions.selectOption(board.version_id);
   await pane.getByRole("button", { name: "Outliner", exact: true }).click();
   const graphPane = outliner(page);
   await graphPane.getByRole("button", { name: shot.label, exact: true }).click();
@@ -454,7 +731,7 @@ test("E5: keyboard browsing, render floods and explicit historical navigation pr
   await expect(oldRow.getByText("No published dependencies", { exact: true })).toBeVisible();
   await toggle.press("ArrowLeft");
   await expect(toggle).toHaveAttribute("aria-expanded", "false");
-  await toggle.press("Space");
+  await toggle.press("Enter");
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await graphPane.getByRole("button", { name: "Used by", exact: true }).press("Enter");
   await expect(graphPane.getByText("No published uses of this version", { exact: true })).toBeVisible();
@@ -780,6 +1057,8 @@ test("Outliner resolves version choices once per board without selecting later p
   await expect(row(1)).toBeVisible();
   await expect(row(0)).not.toContainText("Owner-selected image");
   await expect(row(1)).not.toContainText("Owner-selected image");
+  // RootPicker now opens Review. Let its initial read complete before measuring the update.
+  await expect(review(page).getByText("No panel selected. Choose a panel in Shots to review its image.", { exact: true })).toBeVisible();
   const before = studio.guard!.calls.length;
   // Studio's image picker writes artefact choices. Save a version choice through
   // the owner route to exercise the other supported wire variant.
@@ -789,9 +1068,11 @@ test("Outliner resolves version choices once per board without selecting later p
     { path: `${base}/selections`, command })).toBe(true);
   await expect(row(0)).toContainText("Owner-selected image");
   await expect(row(1)).not.toContainText("Owner-selected image");
-  const reads = studio.guard!.calls.slice(before).filter(call => call.method === "GET");
-  expect(reads.filter(call => /\/items\/[^/]+\/versions(?:\?|$)/.test(call.url) || graphPath.test(call.url.split("?")[0]))).toEqual([]);
-  expect(reads.filter(call => call.url === planPath)).toHaveLength(1);
+  const reads = () => studio.guard!.calls.slice(before).filter(call => call.method === "GET");
+  // One plan read for the overlay and one for the open Review. Neither rereads
+  // topology nor resolves panel choices from the merged versions of their asset.
+  await expect.poll(() => reads().filter(call => call.url === planPath).length).toBe(2);
+  expect(reads().filter(call => call.url.startsWith(`${base}/items/${chosenVersion.item_id}/versions`) || graphPath.test(call.url.split("?")[0]))).toEqual([]);
   studio.assertHermetic();
 });
 
