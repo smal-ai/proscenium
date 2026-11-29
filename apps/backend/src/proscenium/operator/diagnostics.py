@@ -232,7 +232,9 @@ def _frontend_check(settings: Settings) -> Check:
     return _check(name, "ok", "Frontend index is present.")
 
 
-def _tools_check(settings: Settings | None, which: ToolProbe, runner: Runner) -> Check:
+def _tools_check(
+    settings: Settings | None, which: ToolProbe, runner: Runner, *, check_github_auth: bool
+) -> Check:
     name = "tools"
     missing = [tool for tool in ("git", "uv", "node", "npm") if not which(tool)]
     optional = [tool for tool in ("git-lfs", "ffmpeg", "ffprobe") if not which(tool)]
@@ -248,7 +250,7 @@ def _tools_check(settings: Settings | None, which: ToolProbe, runner: Runner) ->
     gh = which("gh")
     if not gh:
         optional.append("GitHub CLI")
-    else:
+    elif check_github_auth:
         try:
             result = runner(
                 [gh, "auth", "status"],
@@ -267,14 +269,14 @@ def _tools_check(settings: Settings | None, which: ToolProbe, runner: Runner) ->
     return _check(name, "warn" if optional else "ok", f"Required tools are installed.{notes}")
 
 
-def doctor(
+def doctor_checks(
     config: Path | None,
     *,
-    as_json: bool,
     runner: Runner,
     probe: HttpProbe,
     which: ToolProbe = shutil.which,
-) -> int:
+    check_github_auth: bool = True,
+) -> list[Check]:
     config = config or default_config_path()
     settings = None
     try:
@@ -298,7 +300,7 @@ def doctor(
         )
     else:
         checks.extend([_data_check(settings), _frontend_check(settings)])
-    checks.append(_tools_check(settings, which, runner))
+    checks.append(_tools_check(settings, which, runner, check_github_auth=check_github_auth))
     providers = _provider_status(settings, probe) if settings else []
     offline = [row["provider_id"] for row in providers if not row["reachable"]]
     if settings is None:
@@ -310,6 +312,18 @@ def doctor(
     checks.append(
         _check("services", "warn" if offline or settings is None else "ok", detail, required=False)
     )
+    return checks
+
+
+def doctor(
+    config: Path | None,
+    *,
+    as_json: bool,
+    runner: Runner,
+    probe: HttpProbe,
+    which: ToolProbe = shutil.which,
+) -> int:
+    checks = doctor_checks(config, runner=runner, probe=probe, which=which)
     if as_json:
         print(json.dumps({"checks": checks}))
     else:

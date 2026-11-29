@@ -181,6 +181,35 @@ class Services:
         with self.registry.store.transaction(write=False) as tx:
             return self._effective_profiles(self._profile_state(tx))
 
+    def resolve_grip_model(self, profile_id: str | None = None) -> tuple[str | None, str]:
+        runtime = self.settings.runtime
+        with self.registry.store.transaction(write=False) as tx:
+            profiles = self._effective_profiles(self._profile_state(tx))
+            by_id = {profile["profile_id"]: profile for profile in profiles}
+            default = by_id.get(runtime.get("profile_id")) or next(iter(profiles), None)
+            if profile_id is not None:
+                selected = by_id.get(profile_id)
+                if selected is None:
+                    raise DomainError("not_found", 404, "Unknown authoring profile.")
+            else:
+                active = tx.get("registry", "active", required=False)
+                project_settings = (
+                    tx.get("private", "settings:" + active["project_id"], required=False)
+                    if active
+                    else None
+                )
+                selected = by_id.get((project_settings or {}).get("default_profile_id"))
+            for profile in (selected, default):
+                if profile is not None:
+                    model = profile.get("grip_model_id") or profile.get("lead_model_id")
+                    if isinstance(model, str) and model.strip():
+                        return profile["profile_id"], model.strip()
+        for key in ("grip_model", "lead_model"):
+            model = runtime.get(key)
+            if isinstance(model, str) and model.strip():
+                return None, model.strip()
+        raise DomainError("capability_unavailable", 503, "No Grip model is configured.")
+
     def configuration_view(self) -> dict[str, Any]:
         with self.registry.store.transaction(write=False) as tx:
             stored = self._profile_state(tx)
@@ -228,6 +257,11 @@ class Services:
                 [selected["name"], selected["lead_model_id"], *selected["worker_model_ids"]]
             ):
                 raise DomainError("invalid_request", 422)
+            if "grip_model_id" in body:
+                model = body["grip_model_id"]
+                if model is not None and not model.strip():
+                    raise DomainError("invalid_request", 422)
+                selected["grip_model_id"] = None if model is None else model.strip()
         with self.registry.store.transaction() as tx:
 
             def effect() -> dict[str, Any]:
@@ -262,7 +296,14 @@ class Services:
                         )
                     stored["deleted"].append(profile_id)
                 else:
-                    stored["overrides"][profile_id] = selected
+                    assert selected is not None
+                    previous = next((p for p in profiles if p["profile_id"] == profile_id), {})
+                    preserved = (
+                        {"grip_model_id": previous["grip_model_id"]}
+                        if "grip_model_id" in previous
+                        else {}
+                    )
+                    stored["overrides"][profile_id] = preserved | selected
                     if profile_id not in stored["order"]:
                         stored["order"].append(profile_id)
                     stored["deleted"] = [i for i in stored["deleted"] if i != profile_id]

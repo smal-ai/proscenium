@@ -38,6 +38,9 @@ class FeatureLifecycle:
         runtime = self.services.extensions.get("copilot")
         if runtime is not None:
             await runtime.start()  # SQLite restoration only. No SDK client/session.
+        grip = self.services.extensions.get("grip")
+        if grip is not None:
+            await grip.start()
         for name, operation, gated in (
             ("job-cancellations", self.services.jobs.dispatch_cancellations, False),
             ("providers", self.services.extension("providers").pump, True),
@@ -195,9 +198,14 @@ class FeatureLifecycle:
         self._relationship_tick.set()
         runtime = self.services.extensions.get("copilot")
         try:
-            # Fence and reap only the owned Copilot runtime, never detached workers.
-            if runtime is not None:
-                await runtime.close()
+            grip = self.services.extensions.get("grip")
+            try:
+                if grip is not None:
+                    await grip.close()
+            finally:
+                # Grip settles first. Creative Copilot owns their shared client.
+                if runtime is not None:
+                    await runtime.close()
         finally:
             try:
                 # Cancel/join preparation and async export acknowledgement before

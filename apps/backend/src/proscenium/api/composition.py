@@ -8,6 +8,8 @@ from proscenium.catalogue import projects_router
 from proscenium.catalogue import router as catalogue_router
 from proscenium.copilot import install as install_copilot
 from proscenium.copilot import router as copilot_router
+from proscenium.grip import install as install_grip
+from proscenium.grip import router as grip_router
 from proscenium.previews import install as install_previews
 from proscenium.previews import router as previews_router
 from proscenium.providers import install as install_providers
@@ -31,6 +33,7 @@ def feature_routers() -> tuple[APIRouter, ...]:
         catalogue_router,
         reviews_router,
         copilot_router,
+        grip_router,
         previews_router,
         providers_router,
     )
@@ -85,6 +88,7 @@ def configure_services(services: Services) -> None:
     install_workflows(services)
     if services.runtime is None and "contexts" not in services.extensions:
         install_copilot(services)
+    install_grip(services)
     services.extensions.setdefault("generation", GenerationAlias(providers))
     services.extensions.setdefault("vlm", ReviewAlias(providers))
     services.extensions.setdefault("image_preparation", Preparation(services, providers))

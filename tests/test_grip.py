@@ -1,0 +1,1702 @@
+"""Grip's owner protocol and permission boundary, with no live SDK or providers."""
+
+import asyncio
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import proscenium.configuration as configuration
+import pytest
+from copilot import CopilotClient
+from copilot.tools import ToolInvocation
+from fastapi.testclient import TestClient
+from proscenium.api.errors import DomainError
+from proscenium.app import create_app
+from proscenium.auth import Caller
+from proscenium.configuration import APP_ROOT, Settings
+from proscenium.contracts import validate
+from proscenium.copilot.native import Configuration, Native
+from proscenium.grip import files as grip_files
+from proscenium.grip import install
+from proscenium.grip import policy as grip_policy
+from proscenium.grip import tools as grip_tools
+from proscenium.grip.policy import Scope, classify
+from proscenium.services import Services
+from starlette.websockets import WebSocketDisconnect
+
+V = {"schema_version": "1.0"}
+BASE = "/api/v1/grip"
+ORIGIN = "http://127.0.0.1:8765"
+OWNER = Caller("owner", "owner-test")
+
+
+def profile(identity, **changes):
+    return (
+        dict(
+            profile_id=identity,
+            name=identity,
+            lead_model_id="lead-" + identity,
+            worker_model_ids=["worker"],
+            scope_status="project_scoped",
+        )
+        | changes
+    )
+
+
+def register(services, root, identity, active=False):
+    root.mkdir()
+    services.registry.register(
+        V
+        | dict(
+            project_id=identity,
+            repository_id="repo-" + identity,
+            name=identity,
+            path=str(root),
+            state="inactive",
+            state_revision=0,
+            native_session_id=None,
+        )
+    )
+    if active:
+        services.activate_project(identity)
+
+
+@pytest.fixture(autouse=True)
+def block_live(monkeypatch, tmp_path):
+    def blocked(*args, **kwargs):
+        pytest.fail("Live SDK and provider requests are forbidden in Grip tests")
+
+    monkeypatch.setattr(CopilotClient, "start", blocked)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", blocked)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", blocked)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(
+        grip_tools,
+        "_probe_loaded_unit_sources",
+        lambda: subprocess.CompletedProcess([], 0, "", ""),
+    )
+
+
+class FakeNative:
+    def __init__(self):
+        self.opens = []
+        self.executed = []
+        self.aborts = []
+        self.sends = []
+        self.host_calls = {}
+        self.results = []
+        self.last_shell_call = None
+        self.pretool_denials = []
+
+    async def open_grip_session(self, *, model_id, session_id, tools, callbacks):
+        self.opens.append((model_id, session_id))
+        sdk = self
+
+        class Session:
+            def __init__(self):
+                self.session_id = session_id or "native-" + uuid4().hex
+                self.task = None
+
+            def event(self, kind, **data):
+                callbacks["on_event"]({"id": uuid4().hex, "type": kind, "data": data})
+
+            def pretool(self, call_id, name, args):
+                return callbacks["hooks"]["on_pre_tool_use"](
+                    {
+                        "sessionId": self.session_id,
+                        "toolCallId": call_id,
+                        "toolName": name,
+                        "toolArgs": args,
+                        "workingDirectory": str(APP_ROOT),
+                    },
+                    {},
+                )
+
+            async def permission(self, kind, call_id, **fields):
+                return await callbacks["on_permission_request"](
+                    {"kind": kind, "toolCallId": call_id, **fields}, {"session_id": self.session_id}
+                )
+
+            async def send(self, text, *, client_turn_id, **kwargs):
+                sdk.sends.append(text)
+                identity = "message-" + client_turn_id
+                if text == "stale permission":
+                    # Even a pre-tool request for a fresh call is too early here.
+                    result = self.pretool("early-" + client_turn_id, "bash", {"command": "echo x"})
+                    sdk.pretool_denials.append(result["permissionDecision"])
+                    delayed = await self.permission(
+                        "shell", sdk.last_shell_call, fullCommandText="echo x"
+                    )
+                    sdk.executed.append(delayed.kind)
+                self.event("user.message", clientTurnId=client_turn_id, messageId=identity)
+                if text == "lose acknowledgement":
+                    raise RuntimeError("transport lost")
+                self.task = asyncio.create_task(self.run(text))
+                return identity
+
+            async def run(self, text):
+                self.event(
+                    "assistant.message_delta", messageId="message-grip", deltaContent="Checking"
+                )
+                if text == "hold":
+                    await asyncio.Future()
+                invocation = sdk.host_calls.get(text)
+                if text == "update config":
+                    invocation = (
+                        "grip_update_config",
+                        {"updates": {"generation_attempt_limit": 7}},
+                    )
+                if invocation:
+                    name, args = invocation
+                    tool = next(t for t in tools if t.name == name)
+                    call_id = uuid4().hex
+                    assert self.pretool(call_id, name, args) == {}
+                    self.event(
+                        "tool.execution_start",
+                        toolCallId=call_id,
+                        toolName=tool.name,
+                        arguments=args,
+                    )
+                    result = await tool.handler(
+                        ToolInvocation(
+                            session_id=self.session_id,
+                            tool_call_id=call_id,
+                            tool_name=tool.name,
+                            arguments=args,
+                        )
+                    )
+                    sdk.executed.append(result.result_type)
+                    if result.result_type == "success":
+                        sdk.results.append(json.loads(result.text_result_for_llm))
+                    self.event(
+                        "tool.execution_complete",
+                        toolCallId=call_id,
+                        success=result.result_type == "success",
+                    )
+                if text in {"change", "blocked", "interrupted shell"}:
+                    command = "cat .env" if text == "blocked" else "echo x"
+                    args = {"command": command}
+                    call_id = uuid4().hex
+                    sdk.last_shell_call = call_id
+                    assert self.pretool(call_id, "bash", args)["permissionDecision"] == "ask"
+                    self.event(
+                        "tool.execution_start", toolCallId=call_id, toolName="bash", arguments=args
+                    )
+                    result = await self.permission("shell", call_id, fullCommandText=command)
+                    sdk.executed.append(result.kind)
+                    self.event(
+                        "tool.execution_complete",
+                        toolCallId=call_id,
+                        success=result.kind == "approve-once",
+                        shellExecution={"exitCode": 130 if text == "interrupted shell" else 0},
+                    )
+                if text in {
+                    "missing pretool",
+                    "mismatched args",
+                    "stale permission",
+                    "native file write",
+                }:
+                    call_id = sdk.last_shell_call if text == "stale permission" else uuid4().hex
+                    if text == "stale permission":
+                        result = self.pretool(call_id, "bash", {"command": "echo x"})
+                        sdk.pretool_denials.append(result["permissionDecision"])
+                    if text == "mismatched args":
+                        assert (
+                            self.pretool(call_id, "bash", {"command": "echo y"})[
+                                "permissionDecision"
+                            ]
+                            == "ask"
+                        )
+                    if text == "native file write":
+                        result = self.pretool(call_id, "edit", {"path": "docs/grip-note"})
+                        sdk.pretool_denials.append(result["permissionDecision"])
+                        rejected = await self.permission(
+                            "write", call_id, fileName="docs/grip-note", diff="+safe text"
+                        )
+                    else:
+                        # Streamed activity is not a trusted pre-tool hook record.
+                        self.event(
+                            "tool.execution_start",
+                            toolCallId=call_id,
+                            toolName="bash",
+                            arguments={"command": "echo x"},
+                        )
+                        rejected = await self.permission("shell", call_id, fullCommandText="echo x")
+                    sdk.executed.append(rejected.kind)
+                if text == "question":
+                    answer = await callbacks["on_user_input_request"](
+                        {
+                            "requestId": "question-one",
+                            "question": "Which service?",
+                            "choices": ["ComfyUI"],
+                        },
+                        {"session_id": self.session_id},
+                    )
+                    sdk.executed.append(answer["answer"])
+                self.event("assistant.message", messageId="message-grip", content="Checked")
+                self.event("session.idle")
+
+            async def abort(self):
+                sdk.aborts.append(self.session_id)
+                if self.task and not self.task.done():
+                    self.task.cancel()
+                    await asyncio.gather(self.task, return_exceptions=True)
+
+            async def disconnect(self):
+                if self.task and not self.task.done():
+                    self.task.cancel()
+                    await asyncio.gather(self.task, return_exceptions=True)
+
+        return Session()
+
+
+def pair(client, services):
+    response = client.post(
+        "/api/v1/owner/session",
+        json=V
+        | dict(
+            operation_id="pair",
+            client_nonce="browser-one",
+            pairing_code=services.auth.issue_pairing(),
+        ),
+        headers={"Idempotency-Key": "pair"},
+    )
+    assert response.status_code == 201, response.text
+    client.headers["X-CSRF-Token"] = response.json()["csrf_token"]
+
+
+def post(client, route, **body):
+    return client.post(
+        BASE + route,
+        json=V | body,
+        headers={"Idempotency-Key": body.get("operation_id", body.get("request_id"))},
+    )
+
+
+def snapshot(client):
+    response = client.get(BASE + "/snapshot")
+    assert response.status_code == 200, response.text
+    return validate("GripSnapshot", response.json())
+
+
+def wait_state(client, predicate):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        state = snapshot(client)
+        if predicate(state):
+            return state
+        time.sleep(0.01)
+    pytest.fail(f"Grip did not reach expected state: {snapshot(client)}")
+
+
+def card(client):
+    return wait_state(client, lambda s: s["pending_decisions"])["pending_decisions"][0]
+
+
+def answer(client, decision, action, *, operation=None, **changes):
+    body = (
+        dict(
+            operation_id=operation or uuid4().hex,
+            decision_id=decision["decision_id"],
+            expected_revision=decision["state_revision"],
+            fingerprint=decision["fingerprint"],
+            action=action,
+            text=None,
+        )
+        | changes
+    )
+    return post(client, f"/decisions/{decision['decision_id']}/answer", **body)
+
+
+@pytest.fixture
+def runtime(tmp_path):
+    config = tmp_path / "private/config.json"
+    config.parent.mkdir()
+    config.write_text(
+        json.dumps(
+            {
+                "data_directory": str(tmp_path / "data"),
+                "runtime": {
+                    "lead_model": "runtime-lead",
+                    "grip_model": "grip-original",
+                    "worker_model": "worker",
+                },
+            }
+        )
+    )
+    config.chmod(0o600)
+    services = Services.create(Settings.load(config))
+    native = FakeNative()
+    grip = install(services, native=native)
+    try:
+        with TestClient(
+            create_app(services=services, manage_features=True, enable_control_socket=False),
+            base_url=ORIGIN,
+            headers={"Origin": ORIGIN},
+        ) as client:
+            yield client, services, grip, native, config
+    finally:
+        services.close()
+
+
+def test_model_profile_crud_resolution_and_frozen_history(runtime, tmp_path):
+    client, services, _, native, _ = runtime
+    pair(client, services)
+    assert services.resolve_grip_model() == (None, "grip-original")
+    services.settings.runtime.pop("grip_model")
+    assert services.resolve_grip_model() == (None, "runtime-lead")
+    services.settings.runtime.pop("lead_model")
+    with pytest.raises(DomainError, match="No Grip model") as exc:
+        services.resolve_grip_model()
+    assert exc.value.status == 503
+
+    def put(identity, **model):
+        body = {k: v for k, v in profile(identity).items() if k != "scope_status"}
+        return services.upsert_profile(
+            OWNER,
+            identity,
+            V
+            | body
+            | model
+            | dict(
+                operation_id=uuid4().hex,
+                expected_revision=services.configuration_view()["revision"],
+            ),
+        )
+
+    put("first", grip_model_id="  grip-first  ")
+    put("other", grip_model_id="grip-other")
+    assert services.resolve_grip_model() == ("first", "grip-first")
+    services.settings.runtime["profile_id"] = "other"
+    assert services.resolve_grip_model() == ("other", "grip-other")
+    register(services, tmp_path / "active", "p-one", active=True)
+    with services.registry.store.transaction() as tx:
+        tx.put("private", "settings:p-one", {"default_profile_id": "first"})
+    assert services.resolve_grip_model() == ("first", "grip-first")
+    assert services.resolve_grip_model("other") == ("other", "grip-other")
+    unknown = post(client, "/requests", request_id="unknown", text="diagnose", profile_id="missing")
+    assert unknown.status_code == 404
+    accepted = post(client, "/requests", request_id="frozen", text="hold", profile_id="first")
+    assert accepted.status_code == 202, accepted.text
+    put("first")
+    assert services.resolve_grip_model("first") == ("first", "grip-first")
+    with pytest.raises(DomainError) as invalid:
+        put("first", grip_model_id="  ")
+    assert invalid.value.status == 422
+    put("first", grip_model_id=None)
+    assert services.resolve_grip_model() == ("first", "lead-first")
+    record = client.get(BASE + "/requests").json()["items"][0]
+    assert (record["effective_profile_id"], record["effective_model_id"]) == ("first", "grip-first")
+    assert snapshot(client)["effective_model_id"] == "grip-first"
+    assert native.opens == [("grip-first", None)]
+
+
+def test_owner_http_lifecycle_socket_and_isolated_store(runtime):
+    client, services, _, native, config = runtime
+    assert client.get(BASE + "/snapshot").status_code == 401
+    for caller in [
+        Caller(
+            "tool",
+            "tool-one",
+            project_id="fixture",
+            work_id="work",
+            owner_epoch=services.ownership.epoch,
+            operations=("getGripSnapshot",),
+        ),
+        Caller(
+            "worker",
+            "worker-one",
+            project_id="fixture",
+            job_id="job",
+            attempt_id="attempt",
+            input_digest="digest",
+            operations=("getGripSnapshot",),
+        ),
+    ]:
+        token = services.auth.issue_capability(caller)
+        assert (
+            client.get(BASE + "/snapshot", headers={"Authorization": f"Bearer {token}"}).status_code
+            == 403
+        )
+        with pytest.raises(WebSocketDisconnect) as denied:
+            with client.websocket_connect(
+                "ws://127.0.0.1:8765" + BASE + "/events/ws",
+                headers={"Authorization": f"Bearer {token}"},
+            ):
+                pytest.fail("Capability upgraded owner socket")
+        assert denied.value.reason == "scope_denied"
+    pair(client, services)
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(
+            BASE + "/events/ws", headers={"Origin": "http://evil.example"}
+        ):
+            pytest.fail("Cross-origin owner socket upgraded")
+    assert (
+        client.post(
+            BASE + "/requests",
+            json=V | {"request_id": "one", "text": "change"},
+            headers={"X-CSRF-Token": "", "Idempotency-Key": "one"},
+        ).status_code
+        == 403
+    )
+    machine = services.settings.data_directory
+    before = (machine / "registry.sqlite3").read_bytes()
+    initial = snapshot(client)
+    assert initial["active_work"] is None and initial["pending_decisions"] == []
+    with client.websocket_connect("ws://127.0.0.1:8765" + BASE + "/events/ws") as ws:
+        ws.send_json(V | {"after_sequence": 0})
+        assert ws.receive_json() == V | {
+            "type": "welcome",
+            "earliest_sequence": 0,
+            "last_sequence": 0,
+        }
+        assert ws.receive_json() == V | {"type": "caught_up", "through_sequence": 0}
+        response = post(client, "/requests", request_id="one", text="change")
+        assert response.status_code == 202, response.text
+        work_id = response.json()["work_id"]
+        first = ws.receive_json()
+        assert first["event_type"] == "request.accepted" and first["sequence"] == 1
+    assert post(client, "/requests", request_id="one", text="change").status_code == 200
+    assert post(client, "/requests", request_id="one", text="different").status_code == 409
+    assert post(client, "/requests", request_id="new", text="hold").status_code == 409
+    assert post(client, "/reset", operation_id="reset", expected_revision=0).status_code == 409
+    decision = card(client)
+    assert decision["work_id"] == work_id
+    assert decision["command_text"] == "echo x"
+    assert decision["target_paths"] == []
+    assert native.executed == []
+    assert answer(client, decision, "approve_once", fingerprint="0" * 64).status_code == 409
+    assert answer(client, decision, "approve_once", expected_revision=1).status_code == 409
+    assert answer(client, decision, "approve_once", decision_id="different").status_code == 422
+    assert (
+        answer(client, decision, "approve_once", operation="approve").json()["state"] == "answered"
+    )
+    assert answer(client, decision, "approve_once", operation="approve").json()["replayed"]
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed == ["approve-once"]
+
+    assert post(client, "/requests", request_id="two", text="change").status_code == 202
+    assert answer(client, card(client), "decline").json()["state"] == "declined"
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed == ["approve-once", "reject"]
+    assert native.opens[1][1] == snapshot(client)["native_session_id"]
+
+    assert post(client, "/requests", request_id="blocked", text="blocked").status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert snapshot(client)["pending_decisions"] == [] and native.executed[-1] == "reject"
+
+    assert post(client, "/requests", request_id="question", text="question").status_code == 202
+    question = card(client)
+    assert question["kind"] == "user_input"
+    assert answer(client, question, "approve_once").status_code == 422
+    assert answer(client, question, "answer", text="ComfyUI").status_code == 200
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed[-1] == "ComfyUI"
+
+    hold = post(client, "/requests", request_id="stop-me", text="change").json()
+    pending = card(client)
+    st = post(client, "/stop", operation_id="stop", target_work_id=hold["work_id"])
+    assert st.status_code == 202 and st.json()["state"] == "stop_requested"
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.aborts and not snapshot(client)["pending_decisions"]
+    assert answer(client, pending, "approve_once").status_code == 409
+    assert (
+        post(client, "/stop", operation_id="stop", target_work_id=hold["work_id"]).status_code
+        == 200
+    )
+    assert post(client, "/stop", operation_id="stop", target_work_id="other").status_code == 409
+
+    current = snapshot(client)["event_sequence"]
+    assert post(client, "/reset", operation_id="conflict", expected_revision=1).status_code == 409
+    reset = post(client, "/reset", operation_id="reset", expected_revision=0)
+    assert reset.status_code == 200 and reset.json()["state_revision"] == 1
+    assert post(client, "/reset", operation_id="reset", expected_revision=0).json()["replayed"]
+    state = snapshot(client)
+    assert state["session_start_sequence"] == current + 1 and state["native_session_id"] is None
+    page = client.get(BASE + "/events", params={"after": current}).json()
+    assert page["events"][0]["event_type"] == "session.reset"
+    assert (
+        client.get(BASE + "/events", params={"after": state["event_sequence"] + 1}).status_code
+        == 410
+    )
+    with client.websocket_connect("ws://127.0.0.1:8765" + BASE + "/events/ws") as ws:
+        ws.send_json(V | {"after_sequence": current})
+        assert ws.receive_json()["type"] == "welcome"
+        assert ws.receive_json() == page["events"][0]
+        assert ws.receive_json()["type"] == "caught_up"
+    with client.websocket_connect("ws://127.0.0.1:8765" + BASE + "/events/ws") as ws:
+        ws.send_json(V | {"after_sequence": state["event_sequence"] + 1})
+        assert ws.receive_json() == V | {"type": "resync_required", "reason": "cursor_expired"}
+    requests = client.get(BASE + "/requests", params={"limit": 2}).json()
+    assert len(requests["items"]) == 2 and requests["next_cursor"]
+    assert client.get(BASE + "/requests", params={"cursor": requests["next_cursor"]}).json()[
+        "items"
+    ]
+    history = client.get(BASE + "/events", params={"limit": 100}).json()["events"]
+    assert all("project_id" not in entry for entry in history)
+    assert [entry["sequence"] for entry in history] == list(range(1, len(history) + 1))
+    assert (machine / "registry.sqlite3").read_bytes() == before
+    assert stat.S_IMODE((machine / "grip.sqlite3").stat().st_mode) == 0o600
+    assert stat.S_IMODE(machine.stat().st_mode) == 0o700
+    assert json.loads(config.read_text())["runtime"]["grip_model"] == "grip-original"
+
+
+def test_typed_config_reapproval_and_active_project_warning(runtime, tmp_path):
+    client, services, _, native, config = runtime
+    pair(client, services)
+    root = tmp_path / "active"
+    register(services, root, "p-one", active=True)
+    with services.registry.project_store("p-one").transaction() as tx:
+        tx.put("work", "test-work", {"state": "running"})
+    project_store = services.registry.project_store("p-one")
+    with project_store.transaction(write=False) as tx:
+        before_state = list(tx.connection.iterdump())
+    response = post(client, "/requests", request_id="edit", text="update config")
+    assert response.status_code == 202
+    decision = card(client)
+    assert "unfinished jobs" in decision["warning"]
+    assert decision["target_paths"] == [str(config)]
+    assert '"generation_attempt_limit": 7' in decision["command_text"]
+    assert "generation_attempt_limit" not in json.loads(config.read_text())
+    # An owner changes a relevant precondition during the wait. The old answer must not write.
+    raw = json.loads(config.read_text())
+    config.write_text(json.dumps(raw | {"generation_attempt_limit": 5}))
+    assert answer(client, decision, "approve_once").status_code == 200
+    second = wait_state(
+        client,
+        lambda s: (
+            s["pending_decisions"]
+            and s["pending_decisions"][0]["decision_id"] != decision["decision_id"]
+        ),
+    )["pending_decisions"][0]
+    assert second["fingerprint"] != decision["fingerprint"]
+    assert json.loads(config.read_text())["generation_attempt_limit"] == 5
+    assert answer(client, second, "approve_once").status_code == 200
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert json.loads(config.read_text())["generation_attempt_limit"] == 7
+    assert stat.S_IMODE(config.stat().st_mode) == 0o600
+    with project_store.transaction(write=False) as tx:
+        assert list(tx.connection.iterdump()) == before_state
+    assert native.executed == ["success"]
+
+
+def test_restart_expires_pending_and_fences_without_resending(runtime, tmp_path):
+    client, services, grip, native, _ = runtime
+    pair(client, services)
+    assert post(client, "/requests", request_id="recover", text="change").status_code == 202
+    pending = card(client)
+    crash_dir = tmp_path / "abrupt-restart"
+    crash_dir.mkdir(mode=0o700)
+    # Snapshot the durable journal before a graceful close cancels the waiter.
+    grip.store.backup(crash_dir / "grip.sqlite3")
+    restarted = Services.create(
+        Settings(data_directory=crash_dir, runtime=services.settings.runtime)
+    )
+    restart_native = FakeNative()
+    try:
+        restored_grip = install(restarted, native=restart_native)
+        asyncio.run(restored_grip.start())
+        state = restored_grip.snapshot()
+        assert state["fenced"] and state["active_work"]["state"] == "outcome_uncertain"
+        assert state["native_session_id"] is not None and not state["pending_decisions"]
+        assert (
+            restored_grip.list_requests(None, 10)["items"][0]["receipt"]["state"]
+            == "outcome_uncertain"
+        )
+        decision_events = [
+            e
+            for e in restored_grip.replay_events(0, 100)["events"]
+            if e["event_type"] == "decision.resolved"
+        ]
+        assert decision_events[0]["payload"]["decision_id"] == pending["decision_id"]
+        assert decision_events[0]["payload"]["state"] == "expired"
+        with pytest.raises(DomainError, match="unresolved native effects"):
+            restored_grip.reset(OWNER, V | {"operation_id": "reset", "expected_revision": 0})
+        assert restart_native.opens == [] and native.executed == []
+    finally:
+        restarted.close()
+
+
+def test_acknowledgement_loss_preserves_observed_native_message(runtime):
+    client, services, _, native, _ = runtime
+    pair(client, services)
+    response = post(client, "/requests", request_id="send-loss", text="lose acknowledgement")
+    assert response.status_code == 202
+    state = wait_state(client, lambda s: s["fenced"])
+    assert state["active_work"]["state"] == "outcome_uncertain"
+    replay = post(client, "/requests", request_id="send-loss", text="lose acknowledgement")
+    assert replay.status_code == 200 and replay.json()["replayed"]
+    assert replay.json()["native_message_id"] == "message-" + response.json()["work_id"]
+    assert native.sends == ["lose acknowledgement"]
+
+
+@pytest.fixture
+def scope(tmp_path):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "docs").mkdir()
+    (checkout / "docs/note").write_text("hello")
+    (checkout / ".env").write_text("fixture secret")
+    (checkout / "secret-link").symlink_to(checkout / ".env")
+    for name in ("active", "inactive"):
+        (tmp_path / name).mkdir()
+    (checkout / "link-active").symlink_to(tmp_path / "active")
+    (tmp_path / "private").mkdir()
+    (tmp_path / "private/config.json").write_text("{}")
+    (tmp_path / "private/other").write_text("fixture configuration data")
+    (checkout / "config-link").symlink_to(tmp_path / "private", target_is_directory=True)
+    return Scope(
+        checkout,
+        tmp_path / "data",
+        tmp_path / "private/config.json",
+        (tmp_path / "active", tmp_path / "inactive"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("systemctl --user status comfyui-local", "allow"),
+        ("journalctl --user -u comfyui-local -n 20 --no-pager", "allow"),
+        ("journalctl --user -n 201 --no-pager", "deny"),
+        ("journalctl --user -n 20", "deny"),
+        ("nvidia-smi", "allow"),
+        ("lms ls", "allow"),
+        ("git status", "deny"),
+        ("proscenium status", "ask"),
+        ("proscenium doctor", "ask"),
+        ("proscenium service status", "ask"),
+        ("proscenium service restart", "deny"),
+        ("proscenium service uninstall", "deny"),
+        ("curl -s http://127.0.0.1:8188/system_stats", "deny"),
+        ("systemctl --user restart comfyui-local", "deny"),
+        ("lms load model", "deny"),
+        ("git branch -D old", "deny"),
+        ("echo x > docs/note", "deny"),
+        ("git status | head -n 3", "deny"),
+        ("curl -X POST http://127.0.0.1:8188/queue", "deny"),
+        ("sed -i s/hello/goodbye/ docs/note", "deny"),
+        ("nvidia-smi | head -n 3", "ask"),
+        ("git diff", "deny"),
+        ("git show", "deny"),
+        ("git remote -v", "deny"),
+        ("curl http://127.0.0.1:8188/undocumented", "deny"),
+        ("nvidia-smi | head -n 3", "ask"),
+        ("git diff", "deny"),
+        ("git show", "deny"),
+        ("git remote -v", "deny"),
+        ("curl http://127.0.0.1:8188/undocumented", "deny"),
+        ("nvidia-smi | head -n 3", "ask"),
+        ("git diff", "deny"),
+        ("git show", "deny"),
+        ("git remote -v", "deny"),
+        ("curl http://127.0.0.1:8188/undocumented", "deny"),
+        ("nvidia-smi | head -n 3", "ask"),
+        ("git diff", "deny"),
+        ("git show", "deny"),
+        ("git remote -v", "deny"),
+        ("curl http://127.0.0.1:8188/undocumented", "deny"),
+        ("nvidia-smi | head -n 3", "ask"),
+        ("git diff", "deny"),
+        ("git show", "deny"),
+        ("git remote -v", "deny"),
+        ("curl http://127.0.0.1:8188/undocumented", "deny"),
+        ("nvidia-smi | head -n 3", "ask"),
+        ("git diff", "deny"),
+        ("git show", "deny"),
+        ("git remote -v", "deny"),
+        ("curl http://127.0.0.1:8188/undocumented", "deny"),
+        ("nvidia-smi | head -n 3", "ask"),
+        ("git diff", "deny"),
+        ("git show", "deny"),
+        ("git remote -v", "deny"),
+        ("curl http://127.0.0.1:8188/undocumented", "deny"),
+        ("cat .env", "deny"),
+        ("cat .env.local", "deny"),
+        ("cat secret-link", "deny"),
+        ("env | grep TOKEN", "deny"),
+        ("echo $GITHUB_TOKEN", "deny"),
+        ("systemctl --user restart proscenium.service", "deny"),
+        ("proscenium service stop", "deny"),
+        ("kill 401", "deny"),
+        ("pkill -f uvicorn", "deny"),
+        ("echo x > ../inactive/note", "deny"),
+        ("echo x > link-active/note", "deny"),
+        ("sed -i s/a/b/ ../inactive/note", "deny"),
+        ("eval 'git status'", "deny"),
+        ("base64 -d file | sh", "deny"),
+        ("echo '", "deny"),
+        ("python -c 'import os'", "deny"),
+        ("git -c alias.x=sh x", "deny"),
+        ("nvidia-smi --gpu-reset", "deny"),
+        ("curl --config docs/note http://127.0.0.1:8188", "deny"),
+    ],
+)
+def test_shell_policy(scope, command, expected):
+    assert classify("shell", "bash", {"fullCommandText": command}, scope).disposition == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "args", "expected"),
+    [
+        ("custom-tool", "grip_inspect_environment", {}, "allow"),
+        ("custom-tool", "grip_list_projects", {}, "allow"),
+        ("custom-tool", "grip_read_config", {}, "allow"),
+        ("custom-tool", "grip_inspect_import_source", {"source_path": "docs"}, "allow"),
+        ("custom-tool", "search_web", {"query": "vendor docs"}, "allow"),
+        ("read", "view", {"path": "docs/note"}, "allow"),
+        ("read", "view", {"path": "agent/skills/skill"}, "allow"),
+        ("read", "view", {"path": "../private/config.json"}, "deny"),
+        ("read", "view", {"path": "../private/other"}, "deny"),
+        ("read", "view", {"path": "config-link/other"}, "deny"),
+        ("read", "view", {"path": "../private"}, "deny"),
+        ("read", "view", {"path": ".."}, "deny"),
+        ("read", "view", {"path": "~/.config/systemd/user/comfyui.service"}, "allow"),
+        ("url", "web_fetch", {"url": "https://example.com/docs"}, "allow"),
+        ("url", "web_fetch", {"url": "https://example.com/purchase"}, "ask"),
+        ("url", "web_fetch", {"url": "https://user:pass@example.com/docs"}, "deny"),
+        ("url", "web_fetch", {"url": "https://127.0.0.1/docs"}, "deny"),
+        ("url", "web_fetch", {"url": "https://example.com/docs?access_token=secret"}, "deny"),
+        ("custom-tool", "grip_manage_service", {"unit": "comfyui.service"}, "ask"),
+        ("custom-tool", "grip_update_config", {}, "ask"),
+        ("custom-tool", "grip_import_project", {}, "ask"),
+        ("custom-tool", "grip_backup_project", {}, "ask"),
+        ("custom-tool", "grip_verify_backup", {}, "ask"),
+        ("write", "write", {"path": "docs/note"}, "deny"),
+        ("custom-tool", "grip_write_file", {"path": "docs/note", "content": "ok"}, "ask"),
+        ("write", "edit", {"path": "../inactive/note"}, "deny"),
+        ("write", "edit", {"path": "link-active/note"}, "deny"),
+        ("write", "edit", {"path": "../config.json"}, "deny"),
+        ("write", "edit", {"path": "~/.config/systemd/user/proscenium.service"}, "deny"),
+        ("read", "view", {"path": ".env"}, "deny"),
+        ("read", "view", {"path": ".env.example"}, "deny"),
+        ("read", "view", {"path": ".envfoo"}, "deny"),
+        ("read", "view", {"path": ".env.example"}, "deny"),
+        ("read", "view", {"path": ".envfoo"}, "deny"),
+        ("read", "view", {"path": ".env.example"}, "deny"),
+        ("read", "view", {"path": ".envfoo"}, "deny"),
+        ("read", "view", {"path": ".env.example"}, "deny"),
+        ("read", "view", {"path": ".envfoo"}, "deny"),
+        ("read", "view", {"path": ".env.example"}, "deny"),
+        ("read", "view", {"path": ".envfoo"}, "deny"),
+        ("read", "view", {"path": ".env.example"}, "deny"),
+        ("read", "view", {"path": ".envfoo"}, "deny"),
+        ("read", "view", {"path": ".env.example"}, "deny"),
+        ("read", "view", {"path": ".envfoo"}, "deny"),
+        ("read", "view", {"path": ".env.local"}, "deny"),
+        ("read", "view", {"path": "secret-link"}, "deny"),
+        ("read", "view", {"path": "~/.ssh/id_ed25519"}, "deny"),
+        ("read", "view", {"path": "~/.config/mixamo/auth.json"}, "deny"),
+        (
+            "custom-tool",
+            "grip_manage_service",
+            {"unit": "proscenium.service", "action": "restart"},
+            "deny",
+        ),
+    ],
+)
+def test_option_a_policy(scope, kind, name, args, expected):
+    assert classify(kind, name, args, scope).disposition == expected
+
+
+def test_native_sdk_options_and_shared_client(tmp_path):
+    services = Services.create(
+        Settings(
+            data_directory=tmp_path / "data",
+            runtime={"worker_model": "worker", "grip_model": " grip "},
+        )
+    )
+    try:
+        native = Native(services)
+        assert native.config.grip_model == "grip"
+        for bad in (None, "", "  ", 3):
+            with pytest.raises(ValueError, match="grip_model"):
+                Configuration.load({"worker_model": "worker", "grip_model": bad})
+
+        class Client:
+            async def create_session(self, **settings):
+                return settings
+
+            async def resume_session(self, session_id, **settings):
+                return {"resumed_session": session_id, **settings}
+
+        client = Client()
+        native.client = client
+        settings = asyncio.run(
+            native.open_grip_session(model_id="grip", session_id=None, tools=[], callbacks={})
+        )
+        resumed = asyncio.run(
+            native.open_grip_session(model_id="grip", session_id="saved", tools=[], callbacks={})
+        )
+        assert native.client is client
+        assert settings["working_directory"] == str(APP_ROOT)
+        assert settings["memory"] == {"enabled": False} and not settings["enable_session_store"]
+        assert not settings["enable_config_discovery"] and settings["skip_custom_instructions"]
+        assert (
+            settings["mcp_servers"] == {}
+            and settings["custom_agents"] == []
+            and not settings["enable_skills"]
+        )
+        assert set(settings["available_tools"]) == {"view", "bash", "web_fetch"}
+        assert resumed["resumed_session"] == "saved" and not resumed["continue_pending_work"]
+        assert (
+            stat.S_IMODE(Path(settings["large_output"]["output_directory"]).stat().st_mode) == 0o700
+        )
+    finally:
+        services.close()
+
+
+def decisions(grip):
+    with grip.store.transaction(write=False) as tx:
+        return tx.all("decisions")
+
+
+def mutation_markers(grip):
+    with grip.store.transaction(write=False) as tx:
+        return tx.all("mutation_dispatched")
+
+
+@pytest.mark.parametrize("prompt", ["missing pretool", "mismatched args", "native file write"])
+def test_native_permission_requires_current_matching_pretool(runtime, prompt):
+    client, services, grip, native, _ = runtime
+    pair(client, services)
+    assert post(client, "/requests", request_id="rejected", text=prompt).status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed == ["reject"]
+    assert decisions(grip) == [] and mutation_markers(grip) == []
+    if prompt == "native file write":
+        assert native.pretool_denials == ["deny"]
+
+
+def test_old_permission_refused_before_and_after_resumed_turn_start(runtime):
+    client, services, grip, native, _ = runtime
+    pair(client, services)
+    assert post(client, "/requests", request_id="original", text="change").status_code == 202
+    assert answer(client, card(client), "decline").status_code == 200
+    session = wait_state(client, lambda s: s["active_work"] is None)["native_session_id"]
+    original_cards = decisions(grip)
+    assert (
+        post(client, "/requests", request_id="resumed", text="stale permission").status_code == 202
+    )
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.opens[-1][1] == session
+    assert native.pretool_denials == ["deny", "deny"]
+    assert native.executed == ["reject", "reject", "reject"]
+    assert decisions(grip) == original_cards
+    assert mutation_markers(grip) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "~/.config/systemd/user/proscenium.service.d/override.conf",
+        "~/.config/systemd/user/default.target.wants/proscenium.service",
+        "~/.config/systemd/user/proscenium-custom.socket.d/listen.conf",
+        "~/.config/systemd/user/proscenium-custom.timer.d/override.conf",
+        "~/.config/systemd/user/proscenium-custom.target.d/override.conf",
+        "~/.config/systemd/user/proscenium-custom.path.d/override.conf",
+        "~/.config/systemd/user/proscenium-custom.slice.d/override.conf",
+    ],
+)
+def test_systemd_unit_tree_is_fenced_for_typed_file_and_shell(scope, path):
+    result = classify("custom-tool", "grip_write_file", {"path": path, "content": "ok"}, scope)
+    assert result.disposition == "deny" and "proscenium service restart" in result.summary
+    result = classify("shell", "bash", {"fullCommandText": f"echo x > {path}"}, scope)
+    assert result.disposition == "deny" and "proscenium service restart" in result.summary
+
+
+def test_systemd_alias_into_protected_directory(scope):
+    protected = scope.app_root / "systemd/proscenium.service.d"
+    protected.mkdir(parents=True)
+    (scope.app_root / "alias").symlink_to(protected, target_is_directory=True)
+    result = classify(
+        "custom-tool",
+        "grip_write_file",
+        {"path": "alias/override.conf", "content": "nothing"},
+        scope,
+    )
+    assert result.disposition == "deny" and "proscenium service restart" in result.summary
+
+
+def unit_fields(fragment):
+    return dict.fromkeys(grip_tools._UNIT_PROPERTIES, "") | {
+        "Id": "external.service",
+        "Names": "external.service",
+        "LoadState": "loaded",
+        "FragmentPath": str(fragment),
+        "ActiveState": "inactive",
+        "SubState": "dead",
+        "ExecStart": "{ path=/usr/bin/sleep ; argv[]=/usr/bin/sleep 600 ; ignore_errors=no ; }",
+    }
+
+
+def unit_output(fields):
+    return subprocess.CompletedProcess(
+        [], 0, "".join(f"{key}={value}\n" for key, value in fields.items()), ""
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "RequiredBy",
+        "Conflicts",
+        "PartOf",
+        "BindsTo",
+        "Wants",
+        "unloaded",
+        "no fragment",
+        "no properties",
+        "unreachable",
+        "opaque script",
+        "dropin",
+        "unsafe exec",
+    ],
+)
+def test_external_service_independence_is_required_before_approval(
+    runtime, tmp_path, monkeypatch, case
+):
+    client, services, grip, native, _ = runtime
+    fragment = tmp_path / "external.service"
+    fragment.write_text("[Service]\nExecStart=/usr/bin/sleep 600\n")
+    fields = unit_fields(fragment)
+    if case in grip_tools._UNIT_DEPENDENCIES:
+        fields[case] = "proscenium.service"
+    elif case == "unloaded":
+        fields["LoadState"] = "not-found"
+    elif case == "no fragment":
+        fields["FragmentPath"] = ""
+    elif case == "no properties":
+        fields.pop("RequiredBy")
+    elif case == "opaque script":
+        fields["ExecStart"] = (
+            "{ path=/home/user/external ; argv[]=/home/user/external ; ignore_errors=no ; }"
+        )
+    elif case == "dropin":
+        dropin = tmp_path / "override.conf"
+        dropin.write_text("[Unit]\nConflicts=proscenium.service\n")
+        fields["DropInPaths"] = str(dropin)
+    elif case == "unsafe exec":
+        fragment.write_text(
+            "[Service]\nExecStart=/usr/bin/systemctl --user stop proscenium.service\n"
+        )
+    calls = []
+
+    def probe(*args):
+        calls.append(args)
+        assert args[2] == "show"
+        assert set(grip_tools._UNIT_PROPERTIES) == set(args[args.index("-p") + 1].split(","))
+        return None if case == "unreachable" else unit_output(fields)
+
+    monkeypatch.setattr(grip_tools, "_probe", probe)
+    native.host_calls["manage unit"] = (
+        "grip_manage_service",
+        {"unit": "external.service", "action": "start"},
+    )
+    pair(client, services)
+    assert post(client, "/requests", request_id="unit", text="manage unit").status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert calls and native.executed == ["failure"]
+    assert decisions(grip) == [] and mutation_markers(grip) == []
+
+
+@pytest.mark.parametrize("change", [None, "content", "new inode", "symlink", "new project"])
+def test_approved_host_file_write_is_bound_to_inode_and_live_registration(
+    runtime, tmp_path, change
+):
+    client, services, grip, native, _ = runtime
+    parent = tmp_path / "write-targets"
+    parent.mkdir()
+    target = parent / "note"
+    target.write_text("before\n")
+    expected = hashlib.sha256(target.read_bytes()).hexdigest()
+    args = {"path": str(target), "content": "after\n"}
+    if change != "content":  # Also bind the digest/inode when the caller omits it.
+        args["expected_sha256"] = expected
+    native.host_calls["write text"] = ("grip_write_file", args)
+    pair(client, services)
+    assert post(client, "/requests", request_id="write", text="write text").status_code == 202
+    pending = card(client)
+    assert pending["target_paths"] == [str(target)]
+    assert "-before\n+after\n" in pending["command_text"]
+    assert target.read_text() == "before\n"
+    if change == "content":
+        target.write_text("human change\n")
+    elif change == "new inode":
+        original = parent / "other-inode"
+        original.write_text("before\n")
+        original.replace(target)
+    elif change == "symlink":
+        other = parent / "other"
+        other.write_text("untouched\n")
+        target.unlink()
+        target.symlink_to(other)
+    elif change == "new project":
+        services.registry.register(
+            V
+            | dict(
+                project_id="new",
+                repository_id="new-repo",
+                name="New",
+                path=str(parent),
+                state="inactive",
+                state_revision=0,
+                native_session_id=None,
+            )
+        )
+    assert answer(client, pending, "approve_once").status_code == 200
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed == ["success" if change is None else "failure"]
+    assert (
+        target.read_text()
+        == {
+            None: "after\n",
+            "content": "human change\n",
+            "new inode": "before\n",
+            "symlink": "untouched\n",
+            "new project": "before\n",
+        }[change]
+    )
+    assert mutation_markers(grip) == []
+    if change == "symlink":
+        assert target.is_symlink()
+
+
+def assert_mutation_fenced(client, grip, name, decision):
+    state = wait_state(client, lambda s: s["fenced"])
+    assert state["fence_reason"] == "mutation_outcome_uncertain"
+    assert state["active_work"]["state"] == "outcome_uncertain"
+    assert (
+        post(client, "/reset", operation_id="unsafe-reset", expected_revision=0).status_code == 409
+    )
+    (marker,) = mutation_markers(grip)
+    assert marker["tool_name"] == name and marker["work_id"] == decision["work_id"]
+    assert marker["invocation_id"] == decision["invocation_id"] and marker["dispatched_at"]
+    history = grip.replay_events(0, 100)["events"]
+    assert [
+        event["payload"]["state"]
+        for event in history
+        if event["event_type"] == "work.state_changed"
+    ][-1] == "outcome_uncertain"
+
+
+@pytest.mark.parametrize("name", ["grip_update_config", "grip_write_file"])
+def test_directory_fsync_failure_after_replace_fences(runtime, tmp_path, monkeypatch, name):
+    client, services, grip, native, config = runtime
+    target = config if name == "grip_update_config" else tmp_path / "file"
+    fsync = os.fsync
+    if name == "grip_write_file":
+        target.write_text("before\n")
+        native.host_calls["write text"] = (name, {"path": str(target), "content": "after\n"})
+    observed = []
+
+    def fail_directory(fd):
+        if (
+            stat.S_ISDIR(os.fstat(fd).st_mode)
+            and Path(os.readlink(f"/proc/self/fd/{fd}")) == target.parent
+        ):
+            if name == "grip_update_config":
+                assert json.loads(target.read_text())["generation_attempt_limit"] == 7
+            else:
+                assert target.read_text() == "after\n"
+            observed.append(mutation_markers(grip)[0]["tool_name"])
+            raise OSError("simulated directory fsync loss")
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_directory)
+    pair(client, services)
+    assert (
+        post(
+            client,
+            "/requests",
+            request_id="disk-error",
+            text="update config" if name == "grip_update_config" else "write text",
+        ).status_code
+        == 202
+    )
+    decision = card(client)
+    assert mutation_markers(grip) == []
+    assert answer(client, decision, "approve_once").status_code == 200
+    assert_mutation_fenced(client, grip, name, decision)
+    assert observed == [name]
+
+
+@pytest.mark.parametrize("verification", ["lost", "observed", "dependency changed"])
+def test_systemd_start_requires_revalidation_and_positive_final_observation(
+    runtime, tmp_path, monkeypatch, verification
+):
+    client, services, grip, native, _ = runtime
+    fragment = tmp_path / "external.service"
+    fragment.write_text("[Service]\nExecStart=/usr/bin/sleep 600\n")
+    started = []
+    fields = unit_fields(fragment)
+
+    def probe(*args):
+        if args[2] == "start":
+            started.append(mutation_markers(grip)[0]["tool_name"])
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if started and verification == "lost":
+            return None
+        return unit_output(
+            fields | ({"ActiveState": "active", "SubState": "running"} if started else {})
+        )
+
+    monkeypatch.setattr(grip_tools, "_probe", probe)
+    native.host_calls["manage unit"] = (
+        "grip_manage_service",
+        {"unit": "external.service", "action": "start"},
+    )
+    pair(client, services)
+    assert post(client, "/requests", request_id="unit", text="manage unit").status_code == 202
+    decision = card(client)
+    assert started == []
+    if verification == "dependency changed":
+        fields["PartOf"] = "proscenium.service"
+    assert answer(client, decision, "approve_once").status_code == 200
+    if verification == "lost":
+        assert_mutation_fenced(client, grip, "grip_manage_service", decision)
+        assert started == ["grip_manage_service"]
+    else:
+        wait_state(client, lambda s: s["active_work"] is None)
+        assert not mutation_markers(grip)
+        assert started == (["grip_manage_service"] if verification == "observed" else [])
+        assert native.executed == (["success"] if verification == "observed" else ["failure"])
+
+
+def test_interrupted_approved_shell_retains_dispatch_marker(runtime):
+    client, services, grip, _, _ = runtime
+    pair(client, services)
+    assert (
+        post(client, "/requests", request_id="shell", text="interrupted shell").status_code == 202
+    )
+    decision = card(client)
+    assert answer(client, decision, "approve_once").status_code == 200
+    assert_mutation_fenced(client, grip, "bash", decision)
+
+
+def test_environment_uses_fixed_host_probes_and_never_resolves_secrets(runtime, monkeypatch):
+    from dataclasses import replace
+
+    client, services, grip, native, _ = runtime
+    services.settings = replace(
+        services.settings,
+        runtime=services.settings.runtime
+        | {
+            "mcp_servers": {
+                "blender": {"type": "stdio", "command": "mcp-for-blender"},
+                "blendswap": {
+                    "type": "http",
+                    "url": "https://blendswap.com/api/mcp",
+                    "bearer_token_env": "BLENDSWAP_KEY",
+                },
+            }
+        },
+        services=(
+            dict(
+                provider_id="local-comfy",
+                endpoint="http://127.0.0.1:8188/sensitive-route",
+                capabilities=["image"],
+                model_id=None,
+                available=None,
+            ),
+            dict(
+                provider_id="lmstudio",
+                endpoint="http://127.0.0.1:1234/v1",
+                capabilities=["vlm"],
+                model_id=None,
+                available=None,
+            ),
+            dict(
+                provider_id="remote-comfy",
+                endpoint="https://example.com",
+                capabilities=["image"],
+                model_id=None,
+                available=None,
+            ),
+        ),
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("must not read secrets")
+
+    monkeypatch.setattr(Settings, "secret_env", forbidden)
+    monkeypatch.setattr(configuration, "_read_dotenv", forbidden)
+    real_client = httpx.Client
+    urls = []
+    commands = []
+
+    def respond(request):
+        assert request.method == "GET" and "authorization" not in request.headers
+        urls.append(str(request.url))
+        return httpx.Response(200, text="body-is-not-a-diagnostic-field")
+
+    monkeypatch.setattr(
+        grip_tools.httpx,
+        "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(respond), **kw),
+    )
+
+    def run(args, **kw):
+        commands.append(args)
+        if args[0] == "git":
+            assert args[:5] == (
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            )
+            assert kw["env"]["GIT_CONFIG_NOSYSTEM"] == "1"
+            stdout = {
+                "status": "# branch.head feature\0# branch.upstream https://example.com/hidden\0? secret-filename\0",
+                "for-each-ref": "feature\nmain\n",
+                "worktree": "worktree /checkout\0HEAD 12345\0branch refs/heads/feature\0\0",
+            }[args[5]]
+        else:
+            stdout = ""
+        return subprocess.CompletedProcess(args, 0, stdout, "")
+
+    monkeypatch.setattr(grip_tools.subprocess, "run", run)
+
+    def doctor(config, *, runner, probe, check_github_auth):
+        assert not check_github_auth
+        assert probe("http://127.0.0.1:8188/system_stats") == 200
+        with pytest.raises(ValueError):
+            probe("http://127.0.0.1:8188/sensitive-route/system_stats")
+        return []
+
+    monkeypatch.setattr(grip_tools, "doctor_checks", doctor)
+
+    def no_socket(*args, **kwargs):
+        raise OSError("fixture unavailable")
+
+    monkeypatch.setattr(grip_tools.socket, "create_connection", no_socket)
+    native.host_calls["diagnostics"] = ("grip_inspect_environment", {})
+    pair(client, services)
+    assert (
+        post(client, "/requests", request_id="diagnostics", text="diagnostics").status_code == 202
+    )
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed == ["success"]
+    assert decisions(grip) == [] and mutation_markers(grip) == []
+    assert urls == ["http://127.0.0.1:8188/system_stats", "http://127.0.0.1:1234/v1/models"]
+    assert len([args for args in commands if args[0] == "git"]) == 3
+    (result,) = native.results
+    assert result["configuration_status"]["blendswap_mcp_declared"] is True
+    assert result["configuration_status"]["blender_mcp_configured"] is True
+    assert "BLENDSWAP_KEY" not in json.dumps(result)
+    assert result["git"] == {
+        "branch": "feature",
+        "clean": False,
+        "changed_count": 0,
+        "untracked_count": 1,
+        "local_branches": ["feature", "main"],
+        "worktree_paths": ["/checkout"],
+    }
+    assert not any(
+        value in json.dumps(result)
+        for value in ("body-is-not-a-diagnostic-field", "example.com/hidden", "secret-filename")
+    )
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        *[
+            f"systemd/user/{kind}.d/override.conf"
+            for kind in (
+                "service",
+                "unit",
+                "socket",
+                "timer",
+                "target",
+                "slice",
+                "scope",
+                "path",
+                "mount",
+                "automount",
+                "swap",
+            )
+        ],
+        "systemd/user/user.conf.d/override.conf",
+        "systemd/user.conf",
+        "systemd/system.conf",
+        "systemd/system.conf.d/override.conf",
+        "systemd/user/default.target.wants/foo.service",
+        "systemd/user/default.target.requires/foo.service",
+        "systemd/user/default.target.upholds/foo.service",
+        "systemd/user-generators/probe",
+        "systemd/user-environment-generators/probe",
+        "environment.d/99-test.conf",
+        "systemd/user/nondescript.conf",
+    ],
+)
+def test_shared_systemd_writes_never_create_a_decision(runtime, tmp_path, monkeypatch, relative):
+    client, services, grip, native, _ = runtime
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    target = home / ".config" / relative
+    target.parent.mkdir(parents=True)
+
+    def forbidden(*args):
+        pytest.fail("A shared configuration target cannot reach unit verification")
+
+    monkeypatch.setattr(grip_tools, "_unit_state", forbidden)
+    native.host_calls["write shared"] = (
+        "grip_write_file",
+        {"path": "~/.config/" + relative, "content": "fixture text"},
+    )
+    pair(client, services)
+    assert post(client, "/requests", request_id="shared", text="write shared").status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert not target.exists()
+    assert native.executed == ["failure"]
+    assert decisions(grip) == [] and mutation_markers(grip) == []
+
+
+def test_shared_systemd_location_is_denied_through_a_directory_alias(scope):
+    shared = scope.app_root / "environment.d"
+    shared.mkdir()
+    (scope.app_root / "shortcut").symlink_to(shared, target_is_directory=True)
+    assert (
+        classify(
+            "custom-tool",
+            "grip_write_file",
+            {"path": "shortcut/99-test.conf", "content": "fixture"},
+            scope,
+        ).disposition
+        == "deny"
+    )
+
+
+@pytest.mark.parametrize("case", ["safe", "unsafe exec", "unsafe drop-in", "unknown independence"])
+def test_named_systemd_write_requires_safe_loaded_unit_and_new_content(
+    runtime, tmp_path, monkeypatch, case
+):
+    client, services, grip, native, _ = runtime
+    user_units = tmp_path / "systemd/user"
+    user_units.mkdir(parents=True)
+    fragment = user_units / "external.service"
+    previous = "[Service]\nExecStart=/usr/bin/sleep 600\n"
+    fragment.write_text(previous)
+    target = fragment
+    content = "[Service]\nExecStart=/usr/bin/sleep 900\n"
+    if case == "unsafe exec":
+        content = "[Service]\nExecStart=/usr/bin/systemctl --user stop proscenium.service\n"
+    elif case == "unsafe drop-in":
+        target = user_units / "external.service.d/override.conf"
+        target.parent.mkdir()
+        content = "[Unit]\nRequires=opaque.service\n"
+    fields = unit_fields(fragment)
+    if case == "unknown independence":
+        fields["PartOf"] = "proscenium.service"
+    monkeypatch.setattr(grip_tools, "_probe", lambda *args: unit_output(fields))
+    native.host_calls["write unit"] = ("grip_write_file", {"path": str(target), "content": content})
+    pair(client, services)
+    assert post(client, "/requests", request_id="write-unit", text="write unit").status_code == 202
+    if case == "safe":
+        pending = card(client)
+        assert pending["target_paths"] == [str(target)]
+        assert answer(client, pending, "approve_once").status_code == 200
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed == ["success" if case == "safe" else "failure"]
+    assert fragment.read_text() == (content if case == "safe" else previous)
+    if case != "safe":
+        assert decisions(grip) == []
+        if target != fragment:
+            assert not target.exists()
+    assert mutation_markers(grip) == []
+
+
+def submit_file_write(runtime, target, content="replacement\n"):
+    client, services, _, native, _ = runtime
+    native.host_calls["publish file"] = (
+        "grip_write_file",
+        {"path": str(target), "content": content},
+    )
+    pair(client, services)
+    assert post(client, "/requests", request_id="publish", text="publish file").status_code == 202
+    return card(client)
+
+
+@pytest.mark.parametrize("competing_kind", [None, "file", "symlink"])
+def test_absent_target_is_published_without_replace(runtime, tmp_path, monkeypatch, competing_kind):
+    client, _, grip, native, _ = runtime
+    target = tmp_path / "output"
+    referent = tmp_path / "other"
+    original_link = os.link
+    decision = submit_file_write(runtime, target)
+    observed = []
+
+    def compete(src, dst, **kwargs):
+        assert kwargs["src_dir_fd"] == kwargs["dst_dir_fd"] and not kwargs["follow_symlinks"]
+        observed.append(dst)
+        if competing_kind == "file":
+            target.write_text("competing bytes\n")
+        elif competing_kind == "symlink":
+            referent.write_text("untouched referent\n")
+            target.symlink_to(referent)
+        original_link(src, dst, **kwargs)
+
+    monkeypatch.setattr(grip_files.os, "link", compete)
+    assert answer(client, decision, "approve_once").status_code == 200
+    state = wait_state(client, lambda s: s["active_work"] is None)
+    assert observed == [target.name]
+    assert native.executed == ["failure" if competing_kind else "success"]
+    assert (
+        target.read_text()
+        == {None: "replacement\n", "file": "competing bytes\n", "symlink": "untouched referent\n"}[
+            competing_kind
+        ]
+    )
+    assert target.is_symlink() == (competing_kind == "symlink")
+    assert not state["fenced"] and not mutation_markers(grip) and not list(tmp_path.glob(".grip-*"))
+
+
+def test_competing_flock_rejects_before_publication(runtime, tmp_path, monkeypatch):
+    client, _, grip, native, _ = runtime
+    target = tmp_path / "output"
+    target.write_text("original\n")
+    original_inode = target.stat().st_ino
+    decision = submit_file_write(runtime, target)
+
+    def forbidden(*args):
+        pytest.fail("A locked target cannot reach the exchange")
+
+    monkeypatch.setattr(grip_files, "_rename_exchange", forbidden)
+    with target.open("rb") as locked:
+        fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert answer(client, decision, "approve_once").status_code == 200
+        state = wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed == ["failure"]
+    assert target.read_text() == "original\n" and target.stat().st_ino == original_inode
+    assert not state["fenced"] and not mutation_markers(grip) and not list(tmp_path.glob(".grip-*"))
+
+
+@pytest.mark.parametrize("restore", [True, False])
+@pytest.mark.parametrize("write_config", [False, True])
+def test_exchange_detects_competing_inode_at_publication_boundary(
+    runtime, tmp_path, monkeypatch, restore, write_config
+):
+    client, services, grip, native, config = runtime
+    target = config if write_config else tmp_path / "output"
+    if write_config:
+        pair(client, services)
+        assert (
+            post(
+                client, "/requests", request_id="config-exchange", text="update config"
+            ).status_code
+            == 202
+        )
+        decision = card(client)
+    else:
+        target.write_text("original\n")
+        decision = submit_file_write(runtime, target)
+    competitor = target.parent / "competitor"
+    competitor.write_text("competing bytes\n")
+    competing_inode = competitor.stat().st_ino
+    exchanges = []
+    exchange = grip_files._rename_exchange
+
+    def compete(directory, source, destination):
+        exchanges.append(destination)
+        if len(exchanges) == 1:
+            competitor.replace(target)
+        elif not restore:
+            raise OSError(errno.EIO, "simulated rollback loss")
+        exchange(directory, source, destination)
+
+    monkeypatch.setattr(grip_files, "_rename_exchange", compete)
+    assert answer(client, decision, "approve_once").status_code == 200
+    if restore:
+        state = wait_state(client, lambda s: s["active_work"] is None)
+        assert not state["fenced"] and not mutation_markers(grip)
+        assert target.read_text() == "competing bytes\n" and target.stat().st_ino == competing_inode
+        assert not list(target.parent.glob(".grip-*"))
+        assert native.executed == ["failure"]
+    else:
+        assert_mutation_fenced(
+            client, grip, "grip_update_config" if write_config else "grip_write_file", decision
+        )
+        (retained,) = list(target.parent.glob(".grip-*"))
+        assert (
+            retained.read_text() == "competing bytes\n"
+            and retained.stat().st_ino == competing_inode
+        )
+        assert "success" not in native.executed
+    assert exchanges == [target.name, target.name]
+
+
+def test_unsupported_atomic_exchange_has_no_blind_replace_fallback(runtime, tmp_path, monkeypatch):
+    client, _, grip, native, _ = runtime
+    target = tmp_path / "output"
+    target.write_text("original\n")
+    decision = submit_file_write(runtime, target)
+
+    def unsupported(*args):
+        raise OSError(errno.EOPNOTSUPP, "no exchange")
+
+    monkeypatch.setattr(grip_files, "_rename_exchange", unsupported)
+    assert answer(client, decision, "approve_once").status_code == 200
+    assert not wait_state(client, lambda s: s["active_work"] is None)["fenced"]
+    assert native.executed == ["failure"]
+    assert (
+        target.read_text() == "original\n"
+        and not mutation_markers(grip)
+        and not list(tmp_path.glob(".grip-*"))
+    )
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        ".config/systemd/user/service.d/override.conf",
+        ".config/systemd/user/default.target.wants/external.service",
+        ".config/systemd/user.conf",
+        ".config/systemd/user.conf.d/override.conf",
+        ".config/systemd/system.conf",
+        ".config/systemd/system.conf.d/override.conf",
+        ".config/systemd/user-generators/gen",
+        ".config/systemd/user-environment-generators/envgen",
+        ".local/share/systemd/user/proscenium.service",
+        ".local/share/systemd/user.conf.d/override.conf",
+        ".local/share/systemd/user-generators/gen",
+        ".local/share/systemd/user-environment-generators/envgen",
+        ".config/environment.d/99-local.conf",
+        "etc/systemd/user.conf.d/override.conf",
+    ],
+)
+def test_protected_systemd_symlink_backing_file_is_denied_before_approval(
+    runtime, monkeypatch, relative
+):
+    client, services, grip, native, _ = runtime
+    home = Path.home()
+    monkeypatch.setattr(grip_policy, "_SYSTEMD_SYSTEM_ROOT", home / "etc/systemd")
+    backing = home / "dotfiles/override.conf"
+    backing.parent.mkdir(parents=True)
+    backing.write_text("original\n")
+    alias = home / relative
+    alias.parent.mkdir(parents=True)
+    alias.symlink_to(backing)
+    native.host_calls["write backing file"] = (
+        "grip_write_file",
+        {"path": str(backing), "content": "changed\n"},
+    )
+    pair(client, services)
+    assert (
+        post(client, "/requests", request_id="backing", text="write backing file").status_code
+        == 202
+    )
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed == ["failure"]
+    assert decisions(grip) == [] and mutation_markers(grip) == []
+    assert backing.read_text() == "original\n" and alias.resolve() == backing
+
+
+@pytest.mark.parametrize("case", ["independent", "conflict", "unsafe exec"])
+@pytest.mark.parametrize("drop_in", [False, True])
+def test_external_unit_symlink_backing_file_requires_same_independence_checks(
+    runtime, monkeypatch, case, drop_in
+):
+    client, services, grip, native, _ = runtime
+    home = Path.home()
+    unit_dir = home / ".config/systemd/user"
+    fragment = unit_dir / "comfyui-local.service"
+    backing = home / "dotfiles" / ("override.conf" if drop_in else fragment.name)
+    backing.parent.mkdir(parents=True)
+    original = "[Service]\nExecStart=/usr/bin/sleep 600\n"
+    backing.write_text(original)
+    alias = unit_dir / "comfyui-local.service.d/override.conf" if drop_in else fragment
+    alias.parent.mkdir(parents=True)
+    alias.symlink_to(backing)
+    if drop_in:
+        fragment.write_text(original)
+    fields = unit_fields(fragment) | {"Id": fragment.name, "Names": fragment.name}
+    if drop_in:
+        fields["DropInPaths"] = str(alias)
+    proposed = "[Service]\nExecStart=/usr/bin/sleep 900\n"
+    if case == "conflict":
+        fields["Conflicts"] = "proscenium.service"
+    elif case == "unsafe exec":
+        proposed = "[Service]\nExecStart=/usr/bin/proscenium service stop\n"
+    probes = []
+
+    def probe(*args):
+        assert args[2] == "show" and args[-1] == "comfyui-local.service"
+        probes.append(args)
+        return unit_output(fields)
+
+    monkeypatch.setattr(grip_tools, "_probe", probe)
+    native.host_calls["write backing file"] = (
+        "grip_write_file",
+        {"path": str(backing), "content": proposed},
+    )
+    pair(client, services)
+    assert (
+        post(client, "/requests", request_id="backing", text="write backing file").status_code
+        == 202
+    )
+    if case == "independent":
+        decision = card(client)
+        assert decision["target_paths"] == [str(backing)]
+        assert backing.read_text() == original
+        assert answer(client, decision, "approve_once").status_code == 200
+    wait_state(client, lambda s: s["active_work"] is None)
+    if case == "independent":
+        assert len(probes) >= 2 and native.executed == ["success"]
+        assert backing.read_text() == proposed
+    else:
+        assert len(probes) == (1 if case == "conflict" else 0)
+        assert native.executed == ["failure"] and decisions(grip) == []
+        assert backing.read_text() == original
+    assert alias.is_symlink() and alias.resolve() == backing and mutation_markers(grip) == []
+
+
+@pytest.mark.parametrize("field", ["FragmentPath", "DropInPaths"])
+def test_loaded_manager_references_protect_backing_files_outside_scan_roots(
+    runtime, tmp_path, monkeypatch, field
+):
+    client, services, grip, native, _ = runtime
+    target = tmp_path / "other-checkout" / "unit-contents"
+    target.parent.mkdir()
+    target.write_text("existing\n")
+    metadata = {
+        "Id": "studio.service",
+        "Names": "studio.service proscenium.service",
+        "FragmentPath": "",
+        "DropInPaths": "",
+    } | {field: str(target)}
+    monkeypatch.setattr(grip_tools, "_probe_loaded_unit_sources", lambda: unit_output(metadata))
+    native.host_calls["write loaded"] = (
+        "grip_write_file",
+        {"path": str(target), "content": "different\n"},
+    )
+    pair(client, services)
+    assert post(client, "/requests", request_id="loaded", text="write loaded").status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed == ["failure"] and decisions(grip) == [] and mutation_markers(grip) == []
+    assert target.read_text() == "existing\n"
+
+
+def test_protected_reverse_alias_added_after_review_blocks_dispatch(runtime, tmp_path):
+    client, _, grip, native, _ = runtime
+    target = tmp_path / "backing"
+    target.write_text("existing\n")
+    decision = submit_file_write(runtime, target)
+    alias = Path.home() / ".config/systemd/user/service.d/override.conf"
+    alias.parent.mkdir(parents=True)
+    alias.symlink_to(target)
+    assert answer(client, decision, "approve_once").status_code == 200
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.executed == ["failure"] and len(decisions(grip)) == 1
+    assert mutation_markers(grip) == [] and target.read_text() == "existing\n"
