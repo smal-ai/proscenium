@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { ConfigurationView, OwnerBootstrap, OwnerSession } from "../../apps/frontend/src/api";
-import { installFakeStudioApi } from "./fixtures";
+import { gripBase, idleGripSocket, installFakeStudioApi } from "./fixtures";
 
 declare global {
   interface Window {
@@ -31,6 +31,7 @@ async function setup(page: Page, baseURL: string) {
     { path: "/api/v1/projects", body: { items: [], next_cursor: null } },
     { path: "/api/v1/configuration", body: configuration },
   ], new URL(baseURL).origin);
+  await page.routeWebSocket(`**${gripBase}/events/ws`, idleGripSocket);
   await page.addInitScript(() => {
     const fetch = window.fetch.bind(window);
     window.pairingFixture = [];

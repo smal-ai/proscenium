@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 import type { AnnotationSave, AnnotationSnapshot, Artifact, ContextSnapshot, Event, ItemRecord, JobRecord, MessageSubmit, ProjectSnapshot, ProxyMapping, RequestRecord, RetainedArtifactSummary, ReviewDetail, ReviewRequest, ReviewTicket, RevisionCommand, ShotPlan, VersionRecord, WorkRecord } from "../../apps/frontend/src/api";
-import { installFakeStudioApi, type MockRoute } from "./fixtures";
+import { gripBase, idleGripSocket, installFakeStudioApi, type MockRoute } from "./fixtures";
 import type { ConfigurationStatus, ConfigurationView } from "../../apps/frontend/src/api";
 
 export const projectId = "isolated-uat";
@@ -216,20 +216,20 @@ export class StudioFixture {
     return next;
   }
 
-  async install(options: { catalogue?: boolean; savedLayout?: boolean; created?: boolean; shotPlan?: ShotPlan; routes?: MockRoute[]; additionalProjectIds?: string[] } = {}) {
+  async install(options: { catalogue?: boolean; savedLayout?: boolean; created?: boolean; shotPlan?: ShotPlan; routes?: MockRoute[]; additionalProjectIds?: string[]; paired?: boolean } = {}) {
     this.page.on("pageerror", error => this.pageErrors.push(error.message));
     if (options.catalogue) this.snapshot.items = structuredClone(items);
-    await this.page.addInitScript(({ id, saved, created }) => {
-      localStorage.setItem("proscenium.owner.session", JSON.stringify({ csrf_token: "synthetic-only" }));
+    await this.page.addInitScript(({ id, saved, created, paired }) => {
+      if (paired) localStorage.setItem("proscenium.owner.session", JSON.stringify({ csrf_token: "synthetic-only" }));
       if (saved) localStorage.setItem(`proscenium.owner.layout.v1.${id}`, JSON.stringify({ mode: "split", navigatorCollapsed: false, assistantCollapsed: false, navigatorWidth: 280, assistantWidth: 400 }));
       if (created) localStorage.setItem(`proscenium.owner.created.${id}`, "true");
-    }, { id: projectId, saved: options.savedLayout ?? false, created: options.created ?? false });
+    }, { id: projectId, saved: options.savedLayout ?? false, created: options.created ?? false, paired: options.paired ?? true });
     const routes: MockRoute[] = [
       ...(options.routes ?? []),
       { path: "/api/v1/projects", body: pageOf([project]) },
       { path: "/api/v1/configuration", handler: route => route.fulfill({ json: this.configuration }) },
       { path: "/api/v1/configuration/status", handler: route => route.fulfill({ json: this.configurationStatus }) },
-      { method: "PUT", path: /\/api\/v1\/configuration\/profiles\/[^/]+$/, handler: route => { const body = route.request().postDataJSON(); const profile = { profile_id: body.profile_id, name: body.name, lead_model_id: body.lead_model_id, worker_model_ids: body.worker_model_ids, scope_status: "project_scoped" as const }; const index = this.configuration.profiles.findIndex(p => p.profile_id === profile.profile_id); if (index < 0) this.configuration.profiles.push(profile); else this.configuration.profiles[index] = profile; this.configuration.revision++; return route.fulfill({ json: this.configuration }); } },
+      { method: "PUT", path: /\/api\/v1\/configuration\/profiles\/[^/]+$/, handler: route => { const body = route.request().postDataJSON(); const profile = { profile_id: body.profile_id, name: body.name, lead_model_id: body.lead_model_id, grip_model_id: body.grip_model_id, worker_model_ids: body.worker_model_ids, scope_status: "project_scoped" as const }; const index = this.configuration.profiles.findIndex(p => p.profile_id === profile.profile_id); if (index < 0) this.configuration.profiles.push(profile); else this.configuration.profiles[index] = profile; this.configuration.revision++; return route.fulfill({ json: this.configuration }); } },
       { method: "POST", path: /\/api\/v1\/configuration\/profiles\/[^/]+\/delete$/, handler: route => { const body = route.request().postDataJSON(); this.configuration.profiles = this.configuration.profiles.filter(p => p.profile_id !== body.profile_id); this.configuration.revision++; return route.fulfill({ json: this.configuration }); } },
       { method: "PUT", path: `${base}/settings`, handler: route => { const body = route.request().postDataJSON(); Object.assign(this.snapshot.settings, { default_profile_id: body.default_profile_id, generation_attempt_limit: body.generation_attempt_limit, state_revision: this.snapshot.settings.state_revision + 1 }); return route.fulfill({ json: { schema_version: "1.0", operation_id: body.operation_id, resource_id: projectId, state: "updated", state_revision: this.snapshot.settings.state_revision, replayed: false } }); } },
       { path: `${base}/snapshot`, handler: async route => { const body = structuredClone({ ...this.snapshot, reviews: this.reviews.map(r => r.ticket) }); if (this.snapshotGate) await this.snapshotGate; await route.fulfill({ json: body }); } },
@@ -351,6 +351,7 @@ export class StudioFixture {
     ];
     this.guard = await installFakeStudioApi(this.page, routes, this.origin);
     await this.page.routeWebSocket("**/*", socket => {
+      if (new URL(socket.url()).pathname === `${gripBase}/events/ws`) { idleGripSocket(socket); return; }
       expect(new URL(socket.url()).pathname).toBe("/api/v1/events");
       expect(new URL(socket.url()).origin).toBe(this.origin.replace(/^http/, "ws"));
       this.sockets.push(socket);

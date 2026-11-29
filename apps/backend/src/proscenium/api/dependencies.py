@@ -8,12 +8,16 @@ from proscenium.services import get_services
 
 
 def owner(request: Request) -> Caller:
-    return get_services(request).auth.owner(request)
+    auth = get_services(request).auth
+    if not getattr(request.state, "refresh_owner_session", True):
+        return auth.owner(request, refresh=False)
+    return auth.owner(request)
 
 
-def owner_websocket(socket: WebSocket) -> Caller:
+def owner_websocket(socket: WebSocket, *, refresh: bool = True) -> Caller:
     try:
-        return socket.app.state.services.auth.owner_socket(socket)
+        auth = socket.app.state.services.auth
+        return auth.owner_socket(socket) if refresh else auth.owner_socket(socket, refresh=False)
     except DomainError as exc:
         raise WebSocketException(code=1008, reason=exc.code) from exc
 

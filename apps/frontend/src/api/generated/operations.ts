@@ -51,6 +51,14 @@ export interface Operations {
   answerOwnerDecision: { body: C.DecisionAnswer; response: C.CommandReceipt; path: { project_id: string; decision_id: string }; query: Record<string, never> };
   replayProjectEvents: { body: never; response: C.EventPage; path: { project_id: string }; query: { after?: number; limit?: number } };
   connectProjectEvents: { body: never; response: never; path: Record<string, never>; query: Record<string, never> };
+  getGripSnapshot: { body: never; response: C.GripSnapshot; path: Record<string, never>; query: Record<string, never> };
+  listGripRequests: { body: never; response: C.GripRequestPage; path: Record<string, never>; query: { cursor?: string; limit?: number } };
+  submitGripRequest: { body: C.GripRequestSubmit; response: C.GripRequestReceipt; path: Record<string, never>; query: Record<string, never> };
+  stopGripWork: { body: C.GripStopCommand; response: C.CommandReceipt; path: Record<string, never>; query: Record<string, never> };
+  resetGripSession: { body: C.GripResetCommand; response: C.CommandReceipt; path: Record<string, never>; query: Record<string, never> };
+  answerGripDecision: { body: C.GripDecisionAnswer; response: C.CommandReceipt; path: { decision_id: string }; query: Record<string, never> };
+  replayGripEvents: { body: never; response: C.GripEventPage; path: Record<string, never>; query: { after?: number; limit?: number } };
+  connectGripEvents: { body: never; response: never; path: Record<string, never>; query: Record<string, never> };
   registerToolArtifact: { body: C.ArtifactRegister; response: C.Artifact; path: Record<string, never>; query: Record<string, never> };
   publishOutputs: { body: C.PublicationSubmit; response: C.PublicationReceipt; path: Record<string, never>; query: Record<string, never> };
   requestPreview: { body: C.PreviewRequest; response: C.JobRecord; path: Record<string, never>; query: Record<string, never> };
@@ -116,6 +124,14 @@ export const routes = {
   answerOwnerDecision: { method: "POST", path: "/api/v1/projects/{project_id}/decisions/{decision_id}/answer", binary: false },
   replayProjectEvents: { method: "GET", path: "/api/v1/projects/{project_id}/events", binary: false },
   connectProjectEvents: { method: "GET", path: "/api/v1/events", binary: false },
+  getGripSnapshot: { method: "GET", path: "/api/v1/grip/snapshot", binary: false },
+  listGripRequests: { method: "GET", path: "/api/v1/grip/requests", binary: false },
+  submitGripRequest: { method: "POST", path: "/api/v1/grip/requests", binary: false },
+  stopGripWork: { method: "POST", path: "/api/v1/grip/stop", binary: false },
+  resetGripSession: { method: "POST", path: "/api/v1/grip/reset", binary: false },
+  answerGripDecision: { method: "POST", path: "/api/v1/grip/decisions/{decision_id}/answer", binary: false },
+  replayGripEvents: { method: "GET", path: "/api/v1/grip/events", binary: false },
+  connectGripEvents: { method: "GET", path: "/api/v1/grip/events/ws", binary: false },
   registerToolArtifact: { method: "POST", path: "/internal/v1/artifacts", binary: false },
   publishOutputs: { method: "POST", path: "/internal/v1/publications", binary: false },
   requestPreview: { method: "POST", path: "/internal/v1/previews", binary: false },

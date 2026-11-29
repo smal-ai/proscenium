@@ -5,7 +5,7 @@
   "generation_attempt_limit": 3,
   "free_space_reserve_bytes": 5368709120,
   "execution_profiles": ["blender-cpu", "unity-local"],
-  "profiles": [{"profile_id": "authoring", "name": "Project authoring", "lead_model_id": "gpt-6.1-sol", "worker_model_ids": ["gpt-6.1-sol"], "scope_status": "project_scoped"}],
+  "profiles": [{"profile_id": "authoring", "name": "Project authoring", "lead_model_id": "gpt-6.1-sol", "grip_model_id": null, "worker_model_ids": ["gpt-6.1-sol"], "scope_status": "project_scoped"}],
   "runtime": {
     "cli_path": "${APP_ROOT}/node_modules/@github/copilot-linux-x64/copilot",
     "lead_model": "gpt-6.1-sol",

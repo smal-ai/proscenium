@@ -678,6 +678,102 @@ paths:
       responses:
         '101': {description: Authenticated WebSocket upgraded.}
         default: {$ref: '#/components/responses/Error'}
+  /api/v1/grip/snapshot:
+    get:
+      operationId: getGripSnapshot
+      responses:
+        '200':
+          description: Owner-only machine session read model with an event replay watermark.
+          content:
+            application/json:
+              schema: {$ref: './schema.json#/$defs/GripSnapshot'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/grip/requests:
+    get:
+      operationId: listGripRequests
+      parameters: [{$ref: '#/components/parameters/Cursor'}, {$ref: '#/components/parameters/Limit'}]
+      responses:
+        '200':
+          description: Durable Grip requests in stable accepted order.
+          content:
+            application/json:
+              schema: {$ref: './schema.json#/$defs/GripRequestPage'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: submitGripRequest
+      parameters: *ownerWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: './schema.json#/$defs/GripRequestSubmit'}
+      responses:
+        '202': &gripRequestResponse
+          description: Accepted or existing Grip request identity and observed status, not proof of completion.
+          content:
+            application/json:
+              schema: {$ref: './schema.json#/$defs/GripRequestReceipt'}
+        '200': *gripRequestResponse
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/grip/stop:
+    post:
+      operationId: stopGripWork
+      parameters: *ownerWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: './schema.json#/$defs/GripStopCommand'}
+      responses:
+        '202': {$ref: '#/components/responses/CommandReceipt'}
+        '200': {$ref: '#/components/responses/CommandReceipt'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/grip/reset:
+    post:
+      operationId: resetGripSession
+      parameters: *ownerWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: './schema.json#/$defs/GripResetCommand'}
+      responses:
+        '200': {$ref: '#/components/responses/CommandReceipt'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/grip/decisions/{decision_id}/answer:
+    parameters:
+      - {name: decision_id, in: path, required: true, schema: {$ref: './schema.json#/$defs/Id'}}
+    post:
+      operationId: answerGripDecision
+      parameters: *ownerWrite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: './schema.json#/$defs/GripDecisionAnswer'}
+      responses:
+        '200': {$ref: '#/components/responses/CommandReceipt'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/grip/events:
+    get:
+      operationId: replayGripEvents
+      parameters:
+        - {name: after, in: query, schema: {type: integer, minimum: 0, default: 0}}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Durable ordered machine event page.
+          content:
+            application/json:
+              schema: {$ref: './schema.json#/$defs/GripEventPage'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/grip/events/ws:
+    get:
+      operationId: connectGripEvents
+      description: WebSocket upgrade using GripSubscription and GripSocketControl definitions in schema.json with ordered machine event replay.
+      responses:
+        '101': {description: Authenticated WebSocket upgraded.}
+        default: {$ref: '#/components/responses/Error'}
   /internal/v1/artifacts:
     post:
       operationId: registerToolArtifact

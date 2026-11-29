@@ -63,7 +63,7 @@ def load_config(path: Path, *, allow_missing: bool = False) -> tuple[Settings, i
         if len(contents) > _CONFIG_LIMIT:
             raise OperatorError("Configuration exceeds the 1 MiB limit.")
         return Settings._from_json_text(
-            contents.decode("utf-8"), config_dir=path.parent
+            contents.decode("utf-8"), config_dir=path.parent, config_path=path
         ), info.st_mode
     except (DomainError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         # Schema and input errors can contain private values. Keep them out of diagnostics.

@@ -125,8 +125,8 @@ class Auth:
             refresh=refresh,
         )
 
-    def owner_socket(self, socket: WebSocket) -> Caller:
-        return self._owner(socket.cookies.get(COOKIE_NAME), "", False)
+    def owner_socket(self, socket: WebSocket, *, refresh: bool = True) -> Caller:
+        return self._owner(socket.cookies.get(COOKIE_NAME), "", False, refresh=refresh)
 
     def _owner(
         self, cookie: str | None, csrf: str, mutation: bool, *, refresh: bool = True

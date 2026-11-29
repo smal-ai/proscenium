@@ -143,67 +143,7 @@ class ProviderService:
         self._background: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self.options = dict(services.settings.provider_options)
-        allowed = {
-            "review_provider_id",
-            "minimum_free_vram_bytes",
-            "vlm_max_tokens",
-            "vlm_reasoning_effort",
-            "vlm_timeout",
-            "image_profiles",
-            "image_recipes",
-            "mesh_profiles",
-            "mesh_recipes",
-            "audio_profiles",
-            "audio_recipes",
-            "video_recipes",
-        }
-        if set(self.options) - allowed:
-            raise ValueError(
-                "Unknown provider_options keys. Credentials must use a parent transport"
-            )
-        for key in ("minimum_free_vram_bytes", "vlm_max_tokens", "vlm_timeout"):
-            default_val = (
-                0
-                if key == "minimum_free_vram_bytes"
-                else DEFAULT_VLM_MAX_TOKENS
-                if key == "vlm_max_tokens"
-                else int(DEFAULT_VLM_TIMEOUT)
-            )
-            value = self.options.get(key, default_val)
-            if type(value) is not int or value < (0 if key == "minimum_free_vram_bytes" else 1):
-                raise ValueError("Invalid provider execution limit")
-        if self.options.get("vlm_max_tokens", DEFAULT_VLM_MAX_TOKENS) > DEFAULT_VLM_MAX_TOKENS:
-            raise ValueError(f"VLM output is bounded to {DEFAULT_VLM_MAX_TOKENS} tokens")
-        if self.options.get("vlm_timeout", int(DEFAULT_VLM_TIMEOUT)) > 600:
-            raise ValueError("VLM timeout is bounded to 600 seconds")
-        if self.options.get("vlm_reasoning_effort", DEFAULT_VLM_REASONING_EFFORT) not in {
-            "off",
-            "low",
-            "medium",
-            "high",
-        }:
-            raise ValueError("vlm_reasoning_effort must be off, low, medium or high")
-        profiles = self.options.get("image_profiles", {})
-        if not isinstance(profiles, dict):
-            raise ValueError(
-                "image_profiles must map host provider IDs to installed versioned image profiles"
-            )
-        for provider_id, revision in profiles.items():
-            validate("Id", provider_id)
-            if not isinstance(revision, str):
-                raise ValueError("image profile revision must be a string")
-            plugin("image", revision)
-        mesh_profiles = self.options.get("mesh_profiles", {})
-        if not isinstance(mesh_profiles, dict):
-            raise ValueError(
-                "mesh_profiles must map host provider IDs to installed versioned mesh profiles"
-            )
-        for provider_id, revision in mesh_profiles.items():
-            validate("Id", provider_id)
-            if not isinstance(revision, str):
-                raise ValueError("mesh profile revision must be a string")
-            plugin("image_to_3d", revision)
-        validate_recipes(self.options)
+        self.validate_options(self.options)
         cancel_review = self.cancel_review
         services.jobs.cancellers["vlm_review"] = cancel_review
         services.jobs.cancellation_eligibility["vlm_review"] = (
@@ -218,6 +158,71 @@ class ProviderService:
             cancel_review,
             self.cancel_review_in_transaction,
         )
+
+    @staticmethod
+    def validate_options(options: dict[str, Any]) -> None:
+        """Validate declared provider settings without creating transports or touching host state."""
+        allowed = {
+            "review_provider_id",
+            "minimum_free_vram_bytes",
+            "vlm_max_tokens",
+            "vlm_reasoning_effort",
+            "vlm_timeout",
+            "image_profiles",
+            "image_recipes",
+            "mesh_profiles",
+            "mesh_recipes",
+            "audio_profiles",
+            "audio_recipes",
+            "video_recipes",
+        }
+        if set(options) - allowed:
+            raise ValueError(
+                "Unknown provider_options keys. Credentials must use a parent transport"
+            )
+        for key in ("minimum_free_vram_bytes", "vlm_max_tokens", "vlm_timeout"):
+            default_val = (
+                0
+                if key == "minimum_free_vram_bytes"
+                else DEFAULT_VLM_MAX_TOKENS
+                if key == "vlm_max_tokens"
+                else int(DEFAULT_VLM_TIMEOUT)
+            )
+            value = options.get(key, default_val)
+            if type(value) is not int or value < (0 if key == "minimum_free_vram_bytes" else 1):
+                raise ValueError("Invalid provider execution limit")
+        if options.get("vlm_max_tokens", DEFAULT_VLM_MAX_TOKENS) > DEFAULT_VLM_MAX_TOKENS:
+            raise ValueError(f"VLM output is bounded to {DEFAULT_VLM_MAX_TOKENS} tokens")
+        if options.get("vlm_timeout", int(DEFAULT_VLM_TIMEOUT)) > 600:
+            raise ValueError("VLM timeout is bounded to 600 seconds")
+        if options.get("vlm_reasoning_effort", DEFAULT_VLM_REASONING_EFFORT) not in {
+            "off",
+            "low",
+            "medium",
+            "high",
+        }:
+            raise ValueError("vlm_reasoning_effort must be off, low, medium or high")
+        profiles = options.get("image_profiles", {})
+        if not isinstance(profiles, dict):
+            raise ValueError(
+                "image_profiles must map host provider IDs to installed versioned image profiles"
+            )
+        for provider_id, revision in profiles.items():
+            validate("Id", provider_id)
+            if not isinstance(revision, str):
+                raise ValueError("image profile revision must be a string")
+            plugin("image", revision)
+        mesh_profiles = options.get("mesh_profiles", {})
+        if not isinstance(mesh_profiles, dict):
+            raise ValueError(
+                "mesh_profiles must map host provider IDs to installed versioned mesh profiles"
+            )
+        for provider_id, revision in mesh_profiles.items():
+            validate("Id", provider_id)
+            if not isinstance(revision, str):
+                raise ValueError("mesh profile revision must be a string")
+            plugin("image_to_3d", revision)
+        validate_recipes(options)
 
     @property
     def artifacts(self) -> ArtifactService:

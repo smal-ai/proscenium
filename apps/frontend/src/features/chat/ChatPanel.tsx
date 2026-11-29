@@ -311,7 +311,7 @@ export function ChatPanel({ visible = true, api, projectId, snapshot, requests, 
       if (output.status === "publication_blocked") return <section className="publication-status" key={output.work_id} role="status"><strong>Finished · publication blocked</strong><p>{output.summary || output.reason_code || "Retained outputs remain accessible. No catalogue publication is confirmed."}</p>{cards}</section>;
       return unrenderedIds.length > 0 ? <div className="retained-turn-outputs" key={output.work_id}>{cards}</div> : null;
     }), [api, projectId, workOutputs, artifactsById, renderedOutputIds, suppressedOutputIds, visible, onInspectArtifact]);
-  return <div className="chat-panel"><div className="chat-scroll" ref={scrollRef} onScroll={onScroll}><div className="chat-scroll-content" ref={contentRef}>
+  return <div className="chat-panel copilot-panel"><div className="chat-scroll" ref={scrollRef} onScroll={onScroll}><div className="chat-scroll-content" ref={contentRef}>
     <div className="copilot-identity"><span className="copilot-mark"><MessageSquare size={16} /></span><div><strong>Project Copilot</strong><small title={work?.work_id}>{work ? work.state.replaceAll("_", " ") : "No active work"}</small></div>{showHeaderStatus && <AssistantStatus {...statusProps} />}
       <button ref={freshTriggerRef} type="button" className="subtle fresh-session-trigger" aria-label="Start fresh Copilot session" aria-controls="fresh-session-confirm" aria-expanded={confirmReset} disabled={!canReset} title={freshSessionTitle} onClick={() => setConfirmReset(open => !open)}><RotateCcw size={12} aria-hidden="true" />Fresh session</button>
     </div>

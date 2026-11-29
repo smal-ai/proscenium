@@ -17,6 +17,8 @@ For V1, an agent-operated Unity project must be inside the active project folder
 
 At minimum, exclude `.env`, `.env.*` except an explicitly sanitised example, `.envrc`, `.direnv/`, private keys, credential stores, SDK/provider tokens and runtime authentication data from Proscenium's automatic context capture, file serving and source materialisation. Disable both native memory (`memory={"enabled": False}`) and the separate cross-session retrieval store (`enable_session_store=False`) on create and resume. A working directory or the memory flag alone does not disable the retrieval store.
 
+Creative Copilot remains confined to one active project folder. Workstation operations under [Section 7](#7-machine-scoped-grip-operator) belong exclusively to the owner-only Grip session. They do not extend the creative Copilot or MCP bridge's authority.
+
 ### Pragmatic boundary and the existing MCP bridge
 
 To avoid crippling authoring tools or adding fragile OS sandboxes, V1 uses a pragmatic, bare-minimum boundary:
@@ -30,6 +32,8 @@ Blender MCP, Unity CLI and tool scripts run with normal workstation user permiss
 ## 2. Automatic operations and confirmations
 
 Automatic permission applies only to work within the active human request, active project and configured tool profile.
+
+This matrix governs project-scoped creative work. Only the separate owner-only Grip session may use the workstation-operations matrix in [Section 7](#7-machine-scoped-grip-operator). Creative Copilot cannot invoke Grip to perform those operations on its behalf.
 
 | Operation | Default |
 | --- | --- |
@@ -86,3 +90,17 @@ Stop holds queued messages until explicit Resume. Independently running render/g
 The Linux workstation is the development and reference execution host. V1 clients are desktop Chromium, Brave and Edge at 1920 × 1080 CSS pixels, DPR 1 for the primary visual acceptance run. DPR 2 and letterboxing are additional coordinate fixtures, not mobile-layout targets.
 
 Automated tests use a pinned Chromium build. Release acceptance records actual installed Brave and Edge versions and exercises media decoding, segment boundaries, frame capture, uploads, WebSocket reconnect and keyboard controls in each. The fixture suite must prove the selected H.264/MP4 implementation in the installed browsers rather than infer codec availability from the browser family name.
+
+## 7. Machine-scoped Grip operator
+
+Grip is an independent machine-scoped operator Copilot session. It operates from `${APP_ROOT}` (the Proscenium checkout and documentation) and does not require an active project. Its session, work, decisions and journal are separate from creative Copilot and persist in a separate `~/.local/share/proscenium/grip.sqlite3` by default. Create and resume Grip with `memory={"enabled": False}` and `enable_session_store=False`. The `/api/v1/grip/...` HTTP and WebSocket surface is owner-only and unreachable from `ToolCapability`, `WorkerCapability` and creative Copilot. Neither session may borrow the other's permissions or context. Unlike project decision recovery, Grip recovery expires pending decisions when it fences interrupted work. It does not replay the native request or reuse approvals.
+
+### Option A approval matrix
+
+| Classification | Rule |
+| --- | --- |
+| Automatic | Read-only diagnostics: native `view` within safe non-secret roots, including Proscenium docs and skills, public `search_web` and permitted public `web_fetch` that does not match the approval rule below, bounded status/logs/doctor, read-only model/MCP/CLI probes, the sanitised `grip_read_config` view, and dry-run import inspection. Use `grip_inspect_environment` first, including for Git metadata and fixed loopback HTTP diagnostics. Native `bash` is automatic only for fixed read-only probes using explicit, verified absolute system binaries. |
+| Approve once | A `DecisionCard` is required for every allowed mutation: external service start/stop/restart via `grip_manage_service`, schema-validated non-secret `config.json` writes via `grip_update_config`, `grip_import_project`, `grip_backup_project`, and permitted writes through `grip_write_file`. File approvals bind the canonical path and prior digest and inode, or proven absence. `grip_verify_backup`, permitted `view` outside automatic roots and supported diagnostic shell commands not verified for automatic dispatch (including raw `proscenium` status and doctor) also require a card. A permitted `web_fetch` requires a card when the percent-decoded URL contains `purchase` as a standalone word, matched case-insensitively. Show the exact command or diff and affected targets, and warn if the active project has live work or unfinished jobs. Approval binds to that exact invocation, not the tool or the whole request. |
+| Hard-denied | Raw reads of private configuration files or their directory. Reading, printing or transmitting credentials, including all `.env*` names, `.ssh`, private keys, `~/.config/mixamo/`, session cookies, auth tokens and credential stores. Stopping, restarting, disabling, uninstalling or killing `proscenium.service`, directly or indirectly, or writing to its unit tree, shared systemd manager configuration, type-wide drop-ins, generators, environment directories or dependency links. Grip finishes cleanly and directs the owner to run `proscenium service restart` for a restart. Native `edit` and `write` and shell file writes. Direct edits to creative files in **any** registered project workspace, active or inactive. Approval cannot override these denials. |
+
+Import, backup and verification use bounded, validated host tools, not raw creative workspace edits. External services such as ComfyUI and LM Studio remain independently operated. Grip may manage a loaded external user service or edit a reviewed unit or drop-in only after approval. The card shows the fragment and exact `ExecStart` alongside the action or diff. The fingerprint binds the loaded unit, drop-ins and dependency properties, plus the identity and digests of `Exec*` executables and direct file entrypoints. Grip scans bounded readable text entrypoints for credential and protected-effect patterns. It refuses protected unit references, shared systemd configuration and its backing files, credential-bearing values, process-control commands and unsafe execution or dependency directives. Static inspection does not run or sandbox compiled programs or verify deep transitive imports and subprocesses. An edit does not reload or restart a service. Grip records the dispatch and fences the work if its outcome cannot be verified.

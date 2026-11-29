@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Box, Film, Image, Layers, PanelLeft, PanelRight, Maximize2 as Maximise2, Minimize2 as Minimise2, RefreshCw, Sparkles, X } from "lucide-react";
+import { Box, Film, Image, Layers, PanelLeft, PanelRight, Maximize2 as Maximise2, Minimize2 as Minimise2, RefreshCw, Sparkles, Wrench, X } from "lucide-react";
 import { ApiClient, ApiError } from "../api";
 import type { Artifact, ConfigurationView, ItemRecord, ProjectRecord, VersionRecord } from "../api";
 import { currentRetainedPreview, RetainedReview, ReviewEmpty } from "../features/review/ReviewChrome";
 import { useArtifactObservations } from "../features/readyArtifactIndex";
 import { typingTarget } from "../features/review/media";
 import { readDrafts } from "../features/review/outbox";
-import type { ComposerSeedIntent, ContextPreparer, CriticSurfaceProps, ReviewSurfaceProps, StoryboardSurfaceProps, StudioComponents, TurnSelection } from "../api/studio";
+import type { ComposerSeedIntent, ContextPreparer, CriticSurfaceProps, GripSurfaceProps, ReviewSurfaceProps, StoryboardSurfaceProps, StudioComponents, TurnSelection } from "../api/studio";
 import { emptySelection } from "../api/studio";
 import { ProjectMenu } from "../features/projects/ProjectMenu";
 import { CatalogueFallback } from "../features/projects/CatalogueFallback";
@@ -15,6 +15,8 @@ import { ChatPanel } from "../features/chat/ChatPanel";
 import { isIdleAutoReleaseReady } from "../features/chat/resume";
 import { useAutoRelease } from "../features/chat/useAutoRelease";
 import { useRequestComposer } from "../features/chat/useRequestComposer";
+import { useGripData } from "../features/grip/useGripData";
+import { useGripCommands } from "../features/grip/useGripCommands";
 import { ConfigurationMenu } from "./ConfigurationMenu";
 import { Pairing, restoreOwner } from "./Pairing";
 import { allPages, useProjectData } from "./useProjectData";
@@ -27,6 +29,8 @@ import "@fontsource/inter/latin-600.css";
 import "@fontsource/jetbrains-mono/latin-400.css";
 import "./studio.css";
 
+type AssistantTab = "Copilot" | "Critic" | "Grip";
+
 export function StudioApp({ components = {} }: { components?: StudioComponents }) {
   const [api] = useState(() => new ApiClient());
   const [paired, setPaired] = useState(() => restoreOwner(api) && !readPrivate("pairing"));
@@ -34,6 +38,9 @@ export function StudioApp({ components = {} }: { components?: StudioComponents }
   const [configuration, setConfiguration] = useState<ConfigurationView | null>(null);
   const [error, setError] = useState("");
   const unauthorised = useCallback(() => { writePrivate("session", null); setPaired(false); }, []);
+  const grip = useGripData(api, paired && !!components.grip, unauthorised);
+  const gripCommands = useGripCommands(api, grip, unauthorised);
+  const [rightTab, setRightTab] = useState<AssistantTab>("Copilot");
   const refreshProjects = useCallback(async () => {
     try { setProjects(await allPages(cursor => api.call("listProjects", { query: { cursor, limit: 100 } }))); }
     catch (e) { setError(describeError(e)); if (e instanceof ApiError && e.status === 401) unauthorised(); }
@@ -44,14 +51,26 @@ export function StudioApp({ components = {} }: { components?: StudioComponents }
     void api.call("getConfigurationView").then(setConfiguration).catch(e => { setError(describeError(e)); if (e instanceof ApiError && e.status === 401) unauthorised(); });
   }, [api, paired, refreshProjects, unauthorised]);
   const active = projects.find(p => p.state === "active" || p.state === "awaiting_resume");
+  useEffect(() => {
+    if (paired) void grip.refreshModel();
+  }, [paired, active?.project_id, configuration?.revision, grip.refreshModel]);
   if (!paired) return <Pairing api={api} onPaired={() => setPaired(true)} />;
-  return <ProjectStudio key={active?.project_id ?? "none"} api={api} projectId={active?.project_id ?? null} projects={projects} configuration={configuration} onConfigurationChange={setConfiguration} components={components} onRefreshProjects={refreshProjects} onUnauthorised={unauthorised} rootError={error} />;
+  return <ProjectStudio key={active?.project_id ?? "none"} api={api} projectId={active?.project_id ?? null} projects={projects} configuration={configuration} onConfigurationChange={setConfiguration} components={components} grip={grip} gripCommands={gripCommands} rightTab={rightTab} setRightTab={setRightTab} onRefreshProjects={refreshProjects} onUnauthorised={unauthorised} rootError={error} />;
 }
 
-function ProjectStudio({ api, projectId, projects, configuration, onConfigurationChange, components, onRefreshProjects, onUnauthorised, rootError }: {
+function ProjectStudio({ api, projectId, projects, configuration, onConfigurationChange, components, grip, gripCommands, rightTab, setRightTab, onRefreshProjects, onUnauthorised, rootError }: {
+  grip: GripSurfaceProps["data"]; gripCommands: GripSurfaceProps["commands"]; rightTab: AssistantTab; setRightTab: (tab: AssistantTab) => void;
   api: ApiClient; projectId: string | null; projects: ProjectRecord[]; configuration: ConfigurationView | null; onConfigurationChange: (view: ConfigurationView) => void; components: StudioComponents; onRefreshProjects: () => Promise<void>; onUnauthorised: () => void; rootError: string;
 }) {
   const data = useProjectData(api, projectId, onUnauthorised);
+  const activeProfileId = data.snapshot?.settings.default_profile_id;
+  const previousProfileId = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (activeProfileId === undefined) return;
+    const previous = previousProfileId.current;
+    previousProfileId.current = activeProfileId;
+    if (previous !== undefined && previous !== activeProfileId) void grip.refreshModel();
+  }, [activeProfileId, grip.refreshModel]);
   const { layout, setLayout } = useStudioLayout(projectId, data.snapshot, data.requests.length, data.items.length, data.jobs.length, data.hydrated);
   const chatFocus = layout.mode === "chat_focus";
   const body = useRef<HTMLDivElement>(null);
@@ -74,13 +93,12 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
     setLeftTab(tab);
     if (tab !== "Shots") setShotTarget(undefined);
   }
-  const [rightTab, setRightTab] = useState<"Copilot" | "Critic">("Copilot");
   const [reviewTarget, setReviewTarget] = useState<CriticSurfaceProps["externalTarget"]>();
   const onOpenReview = useCallback((reviewId: string) => {
     setRightTab("Critic");
     setLayout(previous => previous.assistantCollapsed ? { ...previous, assistantCollapsed: false } : previous);
     setReviewTarget({ reviewId, nonce: id() });
-  }, [setLayout]);
+  }, [setLayout, setRightTab]);
   const [version, setVersion] = useState<VersionRecord | null>(() => projectId ? readPrivate(`view.version.${projectId}`) : null);
   const versionRef = useRef(version); versionRef.current = version;
   const [inspectedArtifact, setInspectedArtifact] = useState<Artifact | null>(null);
@@ -134,7 +152,7 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
     setLayout(previous => ({ ...previous, assistantCollapsed: false, mode: hasVersion ? previous.mode : "chat_focus" }));
     const templates = { asset: "Create an asset. Describe its purpose, appearance and preferred authoring or import approach.", scene: "Build a scene. Describe the setting, subjects and intended camera or motion.", storyboard: "Plan a storyboard. Describe the story, audience and shot intentions before choosing production steps." };
     setSeedIntent({ nonce: id(), target: { kind: "new_item", item_kind: itemKind, intent_id: id() }, templateText: templates[itemKind], focusChat: true });
-  }, [setLayout]);
+  }, [setLayout, setRightTab]);
   const onCreateAsset = useCallback(() => seedNewItem("asset"), [seedNewItem]);
   function toggleChatFocus() {
     setLayout(previous => ({ ...previous, mode: previous.mode === "split" ? "chat_focus" : "split", assistantCollapsed: false }));
@@ -264,7 +282,7 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
       autoRelease.settle(requestId, null);
       throw error;
     }
-  }, [projectId]);
+  }, [projectId, setRightTab]);
   const activeWork = data.snapshot?.active_work;
   const unsettledStop = !!composer.pendingStop || data.requests.some(request => request.submission.type === "stop" && request.submission.target_work_id === activeWork?.work_id && ["accepted", "dispatching", "acknowledged", "stop_requested", "outcome_uncertain"].includes(request.receipt.state));
   const canSteer = !composer.stopping && !unsettledStop && (data.snapshot?.execution ? data.snapshot.execution.can_steer_work_id === activeWork?.work_id : (!!activeWork && ["running", "awaiting_user"].includes(activeWork.state) && data.snapshot?.project.state === "active"));
@@ -274,7 +292,7 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
     if (!projectId || !canSteer || !await composer.submit(text, context, "steer", activeWork!.work_id, snapshot?.settings.default_profile_id ?? null)) {
       throw new Error("Steer is not confirmed. Inspect the retained request in Copilot before retrying.");
     }
-  }, [projectId, canSteer, activeWork?.work_id]);
+  }, [projectId, canSteer, activeWork?.work_id, setRightTab]);
   const activeVersionRevision = data.baseRevision + (version && Object.hasOwn(data.versionRevisions, version.version_id) ? data.versionRevisions[version.version_id] : 0);
   const reviewProps = useMemo<ReviewSurfaceProps>(() => ({ visible: !chatFocus, api, projectId: projectId ?? "", version, inspectedArtifact, inspectedArtifactSummary, onClearArtifact, selection, jobs: data.jobs, items: data.items, retainedArtifacts: data.retainedArtifacts, refreshRevision: activeVersionRevision, annotationRevision: data.baseRevision, onContextChange, onContextPreparer, onNavigate, onQueue }),
     [chatFocus, api, projectId, version, inspectedArtifact, inspectedArtifactSummary, onClearArtifact, selection, data.jobs, data.items, data.retainedArtifacts, activeVersionRevision, data.baseRevision, onContextChange, onContextPreparer, onNavigate, onQueue]);
@@ -284,6 +302,8 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
   const catalogueIdentity = useMemo(() => ({ projectName: projects.find(project => project.project_id === projectId)?.name }), [projects, projectId]);
   const Storyboards = components.storyboards;
   const Critic = components.critic;
+  const Grip = components.grip;
+  const gripPendingCount = grip.snapshot?.pending_decisions.length ?? 0;
   const AssistantStatus = components.assistantStatus;
   const pendingReviewCount = useMemo(() => data.reviews.filter(ticket => ticket.awaiting_human === true).length, [data.reviews]);
   const uncertain = activeWork?.state === "outcome_uncertain" || (!!composer.pendingStop && !composer.stopping) || data.requests.some(request => request.receipt.state === "outcome_uncertain");
@@ -293,7 +313,7 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
   return <div className="studio-shell" onPointerDownCapture={cancelFirstOpen} onClickCapture={cancelFirstOpen}>
     <header className="studio-header"><div className="brand"><span className="brand-mark">P</span><strong>PROSCENIUM</strong></div><div className="header-divider" /><ProjectMenu api={api} projects={projects} activeId={projectId} onRefresh={onRefreshProjects} />
       <code className="workspace-path" title={data.snapshot?.project.path}>{data.snapshot?.project.path ?? "No active workstation folder"}</code>
-      <div className="header-spacer" /><span className={data.connection === "Connected" ? "connection connected" : "connection"}><span />{data.connection}</span><button aria-label="Refresh project metadata" title="Refresh metadata without sending a prompt" onClick={() => { void onRefreshProjects(); void data.refresh(); }}><RefreshCw size={14} /></button><ConfigurationMenu api={api} configuration={configuration} snapshot={data.snapshot} onRefresh={data.refresh} onConfigurationChange={onConfigurationChange} />
+      <div className="header-spacer" /><span className={data.connection === "Connected" ? "connection connected" : "connection"}><span />{data.connection}</span><button aria-label="Refresh project metadata" title="Refresh metadata without sending a prompt" onClick={() => { void onRefreshProjects(); void data.refresh(); if (Grip) void grip.refresh(); }}><RefreshCw size={14} /></button><ConfigurationMenu api={api} configuration={configuration} snapshot={data.snapshot} onRefresh={data.refresh} onConfigurationChange={onConfigurationChange} />
     </header>
     <div ref={body} className={`studio-body${chatFocus ? " chat-focus" : ""}`} style={{ gridTemplateColumns: chatFocus ? `${navigatorWidth}px ${layout.navigatorCollapsed ? 0 : 6}px minmax(0,1fr)${layout.assistantCollapsed ? " 52px" : ""}` : `${navigatorWidth}px ${layout.navigatorCollapsed ? 0 : 6}px minmax(320px,1fr) ${layout.assistantCollapsed ? 0 : 6}px ${assistantWidth}px` }}>
       <aside className={`left-panel${layout.navigatorCollapsed ? " collapsed" : ""}`} aria-label="Navigator">
@@ -323,11 +343,12 @@ function ProjectStudio({ api, projectId, projects, configuration, onConfiguratio
       </main>
       {!chatFocus && <div className="splitter-slot">{!layout.assistantCollapsed && <Splitter label="Resize Assistant" direction={-1} value={assistantWidth} min={320} max={assistantMax} onChange={width => setLayout(previous => ({ ...previous, assistantWidth: width }))} />}</div>}
       <aside className={`right-panel${layout.assistantCollapsed ? " collapsed" : ""}`} style={chatFocus && layout.assistantCollapsed ? { gridColumn: 4 } : undefined} aria-label="Assistant panel">
-        {layout.assistantCollapsed && <div className="panel-rail"><button aria-label="Expand Assistant" title="Expand Assistant" onClick={() => setLayout(previous => ({ ...previous, assistantCollapsed: false }))}><PanelRight size={17} /></button><button aria-label={chatFocus ? "Restore split view" : "Chat focus"} title={chatFocus ? "Restore split view" : "Chat focus"} aria-pressed={chatFocus} onClick={toggleChatFocus}>{chatFocus ? <Minimise2 size={17} /> : <Maximise2 size={17} />}</button><div className="panel-rail-status">{renderAssistantStatus(true)}</div></div>}
-        <div className="panel-expanded" hidden={layout.assistantCollapsed}><header className="assistant-heading"><nav className="panel-tabs" aria-label="Assistant tabs"><button aria-selected={rightTab === "Copilot"} onClick={() => setRightTab("Copilot")}><Sparkles size={13} />Copilot{data.snapshot?.pending_decisions.length ? <span className="tab-count">{data.snapshot.pending_decisions.length}</span> : null}</button><button aria-selected={rightTab === "Critic"} data-pending-reviews={pendingReviewCount} title={pendingReviewCount ? `${pendingReviewCount} pending ${pendingReviewCount === 1 ? "review" : "reviews"}` : undefined} onClick={() => setRightTab("Critic")}>Critic{pendingReviewCount > 0 ? <span className="tab-count" aria-hidden="true">{pendingReviewCount}</span> : null}</button></nav><button aria-label={chatFocus ? "Restore split view" : "Chat focus"} title={chatFocus ? "Restore split view" : "Chat focus"} aria-pressed={chatFocus} onClick={toggleChatFocus}>{chatFocus ? <Minimise2 size={15} /> : <Maximise2 size={15} />}</button><button aria-label="Collapse Assistant" title="Collapse Assistant" onClick={() => setLayout(previous => ({ ...previous, assistantCollapsed: true }))}><PanelRight size={15} /></button></header>
+        {layout.assistantCollapsed && <div className="panel-rail"><button aria-label="Expand Assistant" title="Expand Assistant" onClick={() => setLayout(previous => ({ ...previous, assistantCollapsed: false }))}><PanelRight size={17} /></button><button aria-label={chatFocus ? "Restore split view" : "Chat focus"} title={chatFocus ? "Restore split view" : "Chat focus"} aria-pressed={chatFocus} onClick={toggleChatFocus}>{chatFocus ? <Minimise2 size={17} /> : <Maximise2 size={17} />}</button><div className="panel-rail-status">{rightTab === "Grip" ? <button aria-label="Expand Grip" title="Expand Grip" onClick={() => setLayout(previous => ({ ...previous, assistantCollapsed: false }))}><Wrench size={17} />{gripPendingCount > 0 && <span className="tab-count">{gripPendingCount}</span>}</button> : renderAssistantStatus(true)}</div></div>}
+        <div className="panel-expanded" hidden={layout.assistantCollapsed}><header className="assistant-heading"><nav className="panel-tabs" aria-label="Assistant tabs"><button aria-selected={rightTab === "Copilot"} onClick={() => setRightTab("Copilot")}><Sparkles size={13} />Copilot{data.snapshot?.pending_decisions.length ? <span className="tab-count">{data.snapshot.pending_decisions.length}</span> : null}</button><button aria-selected={rightTab === "Critic"} data-pending-reviews={pendingReviewCount} title={pendingReviewCount ? `${pendingReviewCount} pending ${pendingReviewCount === 1 ? "review" : "reviews"}` : undefined} onClick={() => setRightTab("Critic")}>Critic{pendingReviewCount > 0 ? <span className="tab-count" aria-hidden="true">{pendingReviewCount}</span> : null}</button>{Grip && <button aria-label="Grip" aria-selected={rightTab === "Grip"} data-pending-grip-decisions={gripPendingCount} title={gripPendingCount ? `${gripPendingCount} pending Grip ${gripPendingCount === 1 ? "decision" : "decisions"}` : undefined} onClick={() => setRightTab("Grip")}><Wrench size={13} aria-hidden="true" />Grip{gripPendingCount > 0 && <span className="tab-count" aria-hidden="true">{gripPendingCount}</span>}</button>}</nav><button aria-label={chatFocus ? "Restore split view" : "Chat focus"} title={chatFocus ? "Restore split view" : "Chat focus"} aria-pressed={chatFocus} onClick={toggleChatFocus}>{chatFocus ? <Minimise2 size={15} /> : <Maximise2 size={15} />}</button><button aria-label="Collapse Assistant" title="Collapse Assistant" onClick={() => setLayout(previous => ({ ...previous, assistantCollapsed: true }))}><PanelRight size={15} /></button></header>
         <div data-seed-nonce={seedIntent?.nonce} className={rightTab === "Copilot" ? "assistant-content" : "assistant-content hidden"}>{projectId ? <ChatPanel reviewNavigationEpoch={reviewNavigationEpoch} onBeginNavigation={beginReviewNavigation} isCurrentReviewNavigation={isCurrentReviewNavigation} visible={!layout.assistantCollapsed && rightTab === "Copilot"} api={api} projectId={projectId} snapshot={data.snapshot} requests={data.requests} events={data.events} publicationEvents={data.publicationEvents} jobs={data.jobs} selection={selection} prepareContext={prepareContext} composer={composer} autoRelease={autoRelease} onRefresh={data.refresh} items={data.items} retainedArtifacts={data.retainedArtifacts} retainedArtifactReadOrder={data.retainedArtifactReadOrder} reviews={data.reviews} onInspectArtifact={onInspectArtifact} onOpenVersion={onSelect} onOpenReview={Critic ? onOpenReview : undefined} seedIntent={seedIntent} hydrated={data.hydrated} connection={data.connection} showHeaderStatus={false} /> : <Empty icon={<Sparkles size={24} />} title="Your project discussion" text="Activate a project to restore its conversation. No model request is sent on open." />}</div>
         <div className={rightTab === "Critic" ? "critic-content" : "critic-content hidden"}>{projectId && Critic ? <Critic api={api} projectId={projectId} selection={selection} refreshRevision={data.baseRevision} reviews={data.reviews} externalTarget={reviewTarget} items={data.items} retainedArtifacts={data.retainedArtifacts} pendingDecisions={data.snapshot?.pending_decisions} onInspectArtifact={onInspectArtifact} onRefresh={data.refresh} onQueue={onQueue} onSteer={canSteer ? onSteer : undefined} /> : <Empty icon={<Image size={24} />} title="Critic unavailable" text="Visual assessment is not installed. Existing outputs and ordinary project discussion remain available." />}</div>
-        {(rightTab === "Critic" || !projectId) && <footer className="assistant-footer">{renderAssistantStatus(false)}</footer>}
+        {Grip && <div className={rightTab === "Grip" ? "assistant-content" : "assistant-content hidden"}><Grip api={api} data={grip} commands={gripCommands} visible={!layout.assistantCollapsed && rightTab === "Grip"} /></div>}
+        {rightTab !== "Grip" && (rightTab === "Critic" || !projectId) && <footer className="assistant-footer">{renderAssistantStatus(false)}</footer>}
         </div>
       </aside>
     </div>

@@ -159,6 +159,51 @@ class GenerationSubmit(ContractModel):
 class GitFile(ContractModel):
     definition = "GitFile"
 
+class GripDecision(ContractModel):
+    definition = "GripDecision"
+
+class GripDecisionAnswer(ContractModel):
+    definition = "GripDecisionAnswer"
+
+class GripEvent(ContractModel):
+    definition = "GripEvent"
+
+class GripEventPage(ContractModel):
+    definition = "GripEventPage"
+
+class GripRequestPage(ContractModel):
+    definition = "GripRequestPage"
+
+class GripRequestReceipt(ContractModel):
+    definition = "GripRequestReceipt"
+
+class GripRequestRecord(ContractModel):
+    definition = "GripRequestRecord"
+
+class GripRequestSubmit(ContractModel):
+    definition = "GripRequestSubmit"
+
+class GripResetCommand(ContractModel):
+    definition = "GripResetCommand"
+
+class GripSessionResetData(ContractModel):
+    definition = "GripSessionResetData"
+
+class GripSnapshot(ContractModel):
+    definition = "GripSnapshot"
+
+class GripSocketControl(ContractModel):
+    definition = "GripSocketControl"
+
+class GripStopCommand(ContractModel):
+    definition = "GripStopCommand"
+
+class GripSubscription(ContractModel):
+    definition = "GripSubscription"
+
+class GripWorkRecord(ContractModel):
+    definition = "GripWorkRecord"
+
 class Id(ContractModel):
     definition = "Id"
 
@@ -221,6 +266,9 @@ class NativeAgentActivity(ContractModel):
 
 class NullableId(ContractModel):
     definition = "NullableId"
+
+class NullableModelId(ContractModel):
+    definition = "NullableModelId"
 
 class ObjectSelection(ContractModel):
     definition = "ObjectSelection"

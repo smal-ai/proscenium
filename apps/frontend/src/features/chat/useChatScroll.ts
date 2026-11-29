@@ -1,9 +1,8 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { Event, RequestRecord } from "../../api";
 
 const BOTTOM_THRESHOLD = 48;
 
-export function useChatScroll(projectId: string, requests: RequestRecord[], events: Event[]) {
+export function useChatScroll(scopeId: string, requests: readonly unknown[], events: readonly unknown[]) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const following = useRef(true);
@@ -85,7 +84,7 @@ export function useChatScroll(projectId: string, requests: RequestRecord[], even
 
   useLayoutEffect(() => {
     jumpToLatest();
-  }, [projectId, jumpToLatest]);
+  }, [scopeId, jumpToLatest]);
 
   useLayoutEffect(() => {
     restoreAnchor();

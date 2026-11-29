@@ -66,6 +66,7 @@ class Settings:
     attachment_max_count: int = 8
     attachment_max_bytes: int = 100 * 1024**2
     _config_dir: Path | None = field(default=None, repr=False, compare=False)
+    _config_path: Path | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Settings":
@@ -73,11 +74,15 @@ class Settings:
         if not path.exists():
             return cls()
         return cls._from_json_text(
-            path.read_text(encoding="utf-8"), config_dir=path.resolve().parent
+            path.read_text(encoding="utf-8"),
+            config_dir=path.resolve().parent,
+            config_path=path.absolute(),
         )
 
     @classmethod
-    def _from_json_text(cls, text: str, *, config_dir: Path) -> "Settings":
+    def _from_json_text(
+        cls, text: str, *, config_dir: Path, config_path: Path | None = None
+    ) -> "Settings":
         body = json.loads(text)
         allowed_fields = {f.name for f in fields(cls) if not f.name.startswith("_")}
         if not isinstance(body, dict) or set(body) - allowed_fields:
@@ -122,7 +127,7 @@ class Settings:
                 ):
                     raise ValueError(f"{key} must be an array of objects")
                 body[key] = tuple(body[key])
-        return cls(**body, _config_dir=config_dir)
+        return cls(**body, _config_dir=config_dir, _config_path=config_path)
 
     def secret_env(self, name: str) -> str | None:
         if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", name):
@@ -180,8 +185,18 @@ class Settings:
             if not isinstance(service, dict) or not isinstance(service.get("endpoint"), str):
                 raise ValueError("Each service requires a string endpoint")
             endpoint = urlsplit(service["endpoint"])
-            if endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
-                raise ValueError("Service views must not contain credentials or query tokens")
+            if (
+                endpoint.scheme not in {"http", "https"}
+                or not endpoint.hostname
+                or endpoint.port == 0
+                or endpoint.username is not None
+                or endpoint.password is not None
+                or endpoint.query
+                or endpoint.fragment
+            ):
+                raise ValueError(
+                    "Services require HTTP(S) endpoints without credentials or queries"
+                )
         validate("ConfigurationView", self.view())
         from proscenium.providers.preparation import validate_recipes
 

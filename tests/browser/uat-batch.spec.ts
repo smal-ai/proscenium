@@ -784,7 +784,7 @@ test(`Idle-restart ${external ? "annotation Queue" : "Composer Queue"} keeps Res
 
     const running = { ...work(), originating_request_id: held.request_id };
     studio.emit("work.state_changed", running);
-    await expect(page.locator(".copilot-identity small")).toHaveText("running");
+    await expect(page.locator(".copilot-panel .copilot-identity small")).toHaveText("running");
     await expect(status).toHaveAttribute("aria-label", "Starting…");
     await expect(resume).toHaveCount(0);
     await expect(banner).toHaveCount(0);
@@ -794,7 +794,7 @@ test(`Idle-restart ${external ? "annotation Queue" : "Composer Queue"} keeps Res
     const response = await staleResponse;
     expect(await response.json()).toEqual(staleSnapshot);
     await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-    await expect(page.locator(".copilot-identity small")).toHaveText("running");
+    await expect(page.locator(".copilot-panel .copilot-identity small")).toHaveText("running");
     await expect(status).toHaveAttribute("aria-label", "Starting…");
     await expect(resume).toHaveCount(0);
     await expect(banner).toHaveCount(0);
@@ -860,7 +860,7 @@ test("large conversations show the newest wave before older pages without refetc
     expect(requested.slice(0, 4).sort((a, b) => b - a)).toEqual([650, 550, 450, 350]);
     await expect(page.getByText("Assistant reply 750", { exact: true })).toBeInViewport();
     await expect(page.getByText("Assistant reply 2", { exact: true })).toHaveCount(0);
-    const viewport = page.locator(".chat-scroll");
+    const viewport = page.locator(".copilot-panel .chat-scroll");
     const anchor = page.locator('[data-entry-key="request.anchor"]');
     await anchor.evaluate(el => { const viewport = el.closest(".chat-scroll")!; viewport.scrollTop += el.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 1; });
     await expect(page.getByRole("button", { name: "Jump to latest" })).toBeVisible();
@@ -943,10 +943,10 @@ test("middle-wave work still becomes active when a later project event advances 
   try {
     await studio.open(); await studio.ready();
     await expect(page.getByText("Assistant reply 750", { exact: true })).toBeVisible();
-    await expect(page.locator(".copilot-identity small")).toHaveText("No active work");
+    await expect(page.locator(".copilot-panel .copilot-identity small")).toHaveText("No active work");
     await expect.poll(() => snapshots).toBeGreaterThanOrEqual(3);
     older.release();
-    await expect(page.locator(".copilot-identity small")).toHaveText("running");
+    await expect(page.locator(".copilot-panel .copilot-identity small")).toHaveText("running");
     studio.assertHermetic();
   } finally { older.release(); }
 });
@@ -989,7 +989,7 @@ for (const persistent of [false, true]) {
     }
     expect(expiredReads).toBe(persistent ? 2 : 1);
     await expect(page.getByText("Expired generation prompt", { exact: true })).toHaveCount(0);
-    await expect(page.locator(".copilot-identity small")).toHaveText("No active work");
+    await expect(page.locator(".copilot-panel .copilot-identity small")).toHaveText("No active work");
     await expect(page.getByRole("region", { name: "Resume Copilot" })).toHaveCount(0);
     studio.assertHermetic();
   });
@@ -1033,7 +1033,7 @@ test("journal resync replaces older projections with a lower watermark", async (
   studio.requests = [request("stale", "Stale request")];
   await studio.install({ savedLayout: true }); await studio.open(); await studio.ready();
   await expect(page.getByText("Stale request", { exact: true })).toBeVisible();
-  await expect(page.locator(".copilot-identity small")).toHaveText("running");
+  await expect(page.locator(".copilot-panel .copilot-identity small")).toHaveText("running");
   await expect(page.getByRole("region", { name: "Resume Copilot" })).toBeVisible();
   studio.events = longHistory(3);
   studio.requests = [request("replacement", "Replacement request")];
@@ -1045,7 +1045,7 @@ test("journal resync replaces older projections with a lower watermark", async (
   await expect(page.getByText("Stale request", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Assistant reply 12", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Assistant reply 3", { exact: true })).toBeVisible();
-  await expect(page.locator(".copilot-identity small")).toHaveText("No active work");
+  await expect(page.locator(".copilot-panel .copilot-identity small")).toHaveText("No active work");
   await expect(page.locator(".composer-status-row .assistant-status")).toHaveAttribute("aria-label", "Ready");
   await expect(page.getByRole("region", { name: "Resume Copilot" })).toHaveCount(0);
   await expect.poll(() => page.evaluate(id => localStorage.getItem(`proscenium.owner.cursor.${id}`), projectId)).toBe("3");
@@ -1133,7 +1133,7 @@ test("Resume stays visible above the Composer while scrolling a long conversatio
   await studio.install({ savedLayout: true }); await studio.open(); await studio.ready();
   const input = page.getByRole("textbox", { name: "Message Copilot" });
   const resume = page.getByRole("button", { name: "Resume", exact: true });
-  const scroll = page.locator(".chat-scroll");
+  const scroll = page.locator(".copilot-panel .chat-scroll");
   await input.fill("Keep this UAT draft");
   await expect.poll(() => scroll.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThan(2);
   await expect(resume).toBeInViewport();
@@ -1279,12 +1279,12 @@ test("delayed older snapshot cannot resurrect a completed work event", async ({ 
   // The request handler freezes running state before the newer event is delivered.
   await expect.poll(() => studio.guard!.calls.filter(c => c.url === `${base}/snapshot`).length).toBeGreaterThan(beforeRefresh);
   await studio.setWork(null);
-  await expect(page.locator(".copilot-identity small")).toHaveText("No active work");
+  await expect(page.locator(".copilot-panel .copilot-identity small")).toHaveText("No active work");
   delayed.release(); studio.snapshotGate = null;
   await (await staleResponse).finished();
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   await expect(page.locator(".assistant-heading .assistant-status")).toHaveCount(0);
   await expect(page.locator(".composer-status-row .assistant-status")).toHaveAttribute("aria-label", "Ready");
-  await expect(page.locator(".copilot-identity small")).toHaveText("No active work");
+  await expect(page.locator(".copilot-panel .copilot-identity small")).toHaveText("No active work");
   studio.assertHermetic();
 });
