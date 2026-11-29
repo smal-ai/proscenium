@@ -81,6 +81,10 @@ export function GripPanel({ api, data, commands, visible }: GripSurfaceProps) {
     if (confirmResetRevision !== null && sessionRevision !== confirmResetRevision) setConfirmResetRevision(null);
   }, [confirmResetRevision, sessionRevision]);
   useEffect(() => { if (visible && confirmReset) confirmButton.current?.focus(); }, [visible, confirmReset]);
+  function toggleReset(trigger: HTMLButtonElement) {
+    freshTrigger.current = trigger;
+    setConfirmResetRevision(confirmReset ? null : sessionRevision ?? null);
+  }
   function cancelReset() { setConfirmResetRevision(null); freshTrigger.current?.focus(); }
   return <section className="chat-panel grip-panel" aria-label="Grip" hidden={!visible} onKeyDown={event => {
     if (confirmReset && !busy && event.key === "Escape" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !event.defaultPrevented) {
@@ -90,7 +94,7 @@ export function GripPanel({ api, data, commands, visible }: GripSurfaceProps) {
     <header className="copilot-identity grip-identity">
       <span className="copilot-mark"><Wrench size={16} aria-hidden="true" /></span>
       <div><h2>Grip</h2><small>{snapshot?.effective_model_id ?? (snapshot ? "No model configured" : "Loading model…")}{work && ` · ${work.state.replaceAll("_", " ")}`}</small></div>
-      <button ref={freshTrigger} type="button" className="subtle fresh-session-trigger" disabled={!canReset} aria-controls={confirmReset ? "grip-reset-confirm" : undefined} aria-expanded={confirmReset} onClick={() => setConfirmResetRevision(confirmReset ? null : sessionRevision ?? null)}><RotateCcw size={12} aria-hidden="true" />Fresh session</button>
+      <button type="button" className="subtle fresh-session-trigger" disabled={!canReset} aria-controls={confirmReset ? "grip-reset-confirm" : undefined} aria-expanded={confirmReset} onClick={event => toggleReset(event.currentTarget)}><RotateCcw size={12} aria-hidden="true" />Fresh session</button>
     </header>
     <div className="chat-scroll" ref={scrollRef} onScroll={onScroll}><div className="chat-scroll-content" ref={contentRef}>
       {!rows.length && snapshot && <div className="conversation-empty"><h3>Workstation technician</h3><p>Check ComfyUI, LM Studio, Blender MCP, Mixamo, imports or repo health. Read-only checks run automatically. Changes ask for your approval first.</p></div>}
@@ -104,10 +108,12 @@ export function GripPanel({ api, data, commands, visible }: GripSurfaceProps) {
     </div></div>
     {!isFollowing && <button className="chat-jump subtle" onClick={jumpToLatest}><ArrowDown size={13} aria-hidden="true" />Jump to latest</button>}
     <div className="chat-recovery">
-      {snapshot?.fenced && <div className="grip-warning" role="alert"><strong>Grip is fenced</strong>{snapshot.fence_reason && <p>{snapshot.fence_reason}</p>}<p>Reconcile unresolved workstation effects before starting more work.</p></div>}
+      {snapshot?.fenced && <div className="grip-warning" role="alert"><strong>Grip is fenced</strong>{snapshot.fence_reason && <p>{snapshot.fence_reason}</p>}<p>Inspect unresolved workstation effects before starting more work.</p>
+        <button type="button" className="subtle" disabled={!canReset} aria-controls={confirmReset ? "grip-reset-confirm" : undefined} aria-expanded={confirmReset} onClick={event => toggleReset(event.currentTarget)}>Clear fence &amp; start fresh session</button>
+      </div>}
       {snapshot?.pending_decisions.map(decision => <GripDecisionCard key={`${decision.decision_id}.${decision.state_revision}.${decision.fingerprint}`} api={api} decision={decision} stale={stale} onRefresh={refresh} />)}
       {confirmReset && <section id="grip-reset-confirm" className="reset-session-card" aria-label="Confirm fresh Grip session">
-        <h3>Start fresh Grip session</h3><p>Clear this conversation view and start a new Grip session. Previous requests and events remain in workstation history.</p>
+        <h3>Start fresh Grip session</h3><p>{snapshot?.fenced ? "Starting a fresh session clears the fence and starts a new conversation without undoing or replaying previous workstation effects." : "Clear this conversation view and start a new Grip session."} Previous requests and events remain in workstation history.</p>
         <div className="reset-session-actions"><button ref={confirmButton} type="button" className="primary" disabled={!canReset} onClick={() => void reset(confirmResetRevision).then(done => {
           if (done) setConfirmResetRevision(current => current === confirmResetRevision ? null : current);
         })}>Start fresh session</button><button type="button" className="subtle" disabled={busy} onClick={cancelReset}>Cancel</button></div>

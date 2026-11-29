@@ -165,7 +165,9 @@ class Turn:
     pre_tool_arguments: dict[str, dict[str, Any]] = field(default_factory=dict)
     effects_uncertain: bool = False
     native_effects: set[str] = field(default_factory=set)
-    permission_calls: set[str] = field(default_factory=set)
+    permission_outcomes: dict[str, tuple[bool, str, str]] = field(default_factory=dict)
+    pending_permissions: set[str] = field(default_factory=set)
+    completed_calls: set[str] = field(default_factory=set)
     tool_events: dict[str, tuple[str, Any]] = field(default_factory=dict)
     host_handlers: set[asyncio.Task[Any]] = field(default_factory=set)
     decisions: dict[str, asyncio.Future[dict[str, Any] | None]] = field(default_factory=dict)
@@ -271,6 +273,8 @@ class GripService:
         self._request(tx, work, "cancelled" if state == "stopped" else state, detail_code=detail)
         control = self._state(tx)
         if state == "outcome_uncertain":
+            if not control["fence_reason"]:
+                control["session_revision"] += 1
             control["fence_reason"] = detail or "outcome_uncertain"
         else:
             control["active_work_id"] = None
@@ -458,14 +462,18 @@ class GripService:
                 revision = control["session_revision"]
                 if body["expected_revision"] != revision:
                     raise DomainError("revision_conflict", 409, current_revision=revision)
-                if control["active_work_id"] or control["fence_reason"]:
-                    raise DomainError(
-                        "work_active", 409, "Grip still has work or unresolved native effects."
-                    )
+                work = self._active(tx)
+                if self.turn is not None or (
+                    work and work["state"] in RUNNING | {"pending", "stop_requested"}
+                ):
+                    raise DomainError("work_active", 409, "Grip still has active work.")
                 revision += 1
+                for decision in self._pending(tx):
+                    self._decide(tx, decision, "expired", actor)
                 sequence = self.store.emit(
                     tx, "session.reset", {"session_revision": revision}, actor=actor
                 )
+                self.store.clear_mutations_on_reset(tx, sequence)
                 _save(
                     tx,
                     "session",
@@ -922,11 +930,15 @@ class GripService:
                     return
                 start = kind.endswith("_start")
                 success = data.get("success") is True
+                if not start:
+                    turn.completed_calls.add(call_id)
                 if not start and call_id in turn.native_effects:
-                    success = success and not data.get("error") and shell_exit_code(data) == 0
-                    if success and not turn.stop_requested:
+                    error = data.get("error")
+                    denied = isinstance(error, dict) and error.get("code") == "denied"
+                    success = success and not error and shell_exit_code(data) == 0
+                    if denied or (success and not turn.stop_requested):
                         self.store.settle_mutation(tx, self._invocation(turn, call_id))
-                        turn.native_effects.remove(call_id)
+                        turn.native_effects.discard(call_id)
                     else:
                         turn.effects_uncertain = True
                         self._finish(
@@ -1220,6 +1232,8 @@ class GripService:
         sid, call_id = invocation.get("session_id"), data.get("toolCallId")
         if not self._current(turn, sid) or not isinstance(call_id, str) or not call_id:
             return False, "Grip cannot verify the current native invocation."
+        if call_id in turn.completed_calls:
+            return False, "This permission invocation has already settled."
         kind = data.get("kind")
         if kind == "write":
             return False, "Native edits are prohibited. Use grip_write_file."
@@ -1262,18 +1276,47 @@ class GripService:
         }
         if NATIVE_TOOLS.get(name) != kind or kind not in expected_keys:
             return False, "Tool is not available in Grip."
+        claim = _hash([turn.work_id, call_id, kind])
+        if claim in turn.pending_permissions:
+            return False, "This permission invocation is already being reviewed."
         original_key, permission_key = expected_keys[kind]
         if (
             not isinstance(arguments.get(original_key), str)
             or not isinstance(data.get(permission_key), str)
             or (kind != "read" and arguments[original_key] != data[permission_key])
         ):
-            return False, "Permission arguments do not match the pre-tool invocation."
-        claim = _hash([turn.work_id, call_id, kind, data.get("url") if kind == "url" else None])
-        if claim in turn.permission_calls:
-            return False, "This permission invocation has already been reviewed."
-        turn.permission_calls.add(claim)
+            reason = "Permission arguments do not match the pre-tool invocation."
+            turn.permission_outcomes[claim] = (False, "", reason)
+            return False, reason
+        prior = turn.permission_outcomes.get(claim)
+        if prior is not None and not prior[0]:
+            return False, "This permission invocation was already denied."
+        turn.pending_permissions.add(claim)
+        try:
+            # An interrupted review cannot leave this claim open for a fresh approval.
+            turn.permission_outcomes[claim] = (False, "", "Permission review did not complete.")
+            approved, fingerprint, reason = await self._review_permission(
+                turn, sid, call_id, kind, name, data, arguments, claim, prior
+            )
+            turn.permission_outcomes[claim] = (approved, fingerprint, reason)
+            return approved, reason
+        finally:
+            turn.pending_permissions.discard(claim)
+
+    async def _review_permission(
+        self,
+        turn: Turn,
+        sid: str,
+        call_id: str,
+        kind: str,
+        name: str,
+        data: dict[str, Any],
+        arguments: dict[str, Any],
+        claim: str,
+        prior: tuple[bool, str, str] | None,
+    ) -> tuple[bool, str, str]:
         approved: str | None = None
+        fingerprint = ""
         for _ in range(8):
             try:
                 result, evidence = await asyncio.to_thread(
@@ -1282,19 +1325,22 @@ class GripService:
             except DomainError as exc:
                 return (
                     False,
+                    "",
                     exc.message
                     if isinstance(exc, tools.GripToolError)
                     else "A target could not be verified.",
                 )
             except PolicyViolation as exc:
-                return False, str(exc)
+                return False, "", str(exc)
             except (OSError, ValueError, TypeError, RuntimeError):
                 # Preserve fixed fence explanations, not exception paths from libc.
-                return False, "A target crossed a protected boundary or could not be verified."
-            if not self._current(turn, sid) or result.disposition == "deny":
-                return False, result.summary
+                return False, "", "A target crossed a protected boundary or could not be verified."
+            if not self._current(turn, sid) or call_id in turn.completed_calls:
+                return False, "", "This permission invocation has already settled."
+            if result.disposition == "deny":
+                return False, "", result.summary
             if self._pretool(turn, sid, call_id) != (name, arguments):
-                return False, "Grip cannot verify a matching pre-tool invocation."
+                return False, "", "Grip cannot verify a matching pre-tool invocation."
             warning, busy = self._warning() if result.disposition == "ask" else (None, {})
             fingerprint = _hash(
                 [
@@ -1303,22 +1349,29 @@ class GripService:
                     name,
                     data,
                     arguments,
+                    result.disposition,
                     result.target_paths,
                     evidence,
                     busy,
                 ]
             )
+            if prior is not None:
+                # The CLI can check paths and commands separately for one shell call.
+                # Neither check may reuse approval for a different operation.
+                if prior[1] == fingerprint:
+                    return True, fingerprint, prior[2]
+                return False, fingerprint, "This permission invocation changed after approval."
             if (result.disposition == "allow" and approved is None) or approved == fingerprint:
                 shell_call = call_id if result.disposition == "ask" and kind == "shell" else None
                 if not self._claim(turn, claim, fingerprint, shell_call=shell_call):
-                    return False, "This permission invocation has already settled."
+                    return False, fingerprint, "This permission invocation has already settled."
                 if shell_call is not None:
                     turn.native_effects.add(shell_call)
-                return True, "approved_once" if approved is not None else "verified_readonly"
+                return True, fingerprint, "approved_once" if approved is not None else "automatic"
             if not await self._approve(turn, name, call_id, fingerprint, result, warning):
-                return False, "The owner declined or cancelled this invocation."
+                return False, fingerprint, "The owner declined or cancelled this invocation."
             approved = fingerprint
-        return False, "The targets did not stay stable. Request a fresh invocation."
+        return False, fingerprint, "The targets did not stay stable. Request a fresh invocation."
 
     def _handler(self, turn: Turn, name: str) -> ToolHandler:
         async def run(invocation: ToolInvocation) -> ToolResult:

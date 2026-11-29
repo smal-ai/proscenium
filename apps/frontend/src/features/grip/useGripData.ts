@@ -53,16 +53,18 @@ export function applyGripEvent(previous: GripProjection, event: GripEvent): Grip
   if (event.sequence !== previous.snapshot.event_sequence + 1) throw new JournalGap();
   const snapshot = { ...previous.snapshot, event_sequence: event.sequence };
   const next = { ...previous, snapshot, events: [...previous.events, event] };
+  function fence(reason: string) {
+    if (!snapshot.fenced) snapshot.session_revision += 1;
+    snapshot.fenced = true;
+    snapshot.fence_reason = reason;
+  }
   switch (event.event_type) {
     case "work.state_changed": {
       const work = event.payload as GripWorkRecord;
       snapshot.active_work = terminal.has(work.state) ? null : work;
       if (work.model_id) snapshot.effective_model_id = work.model_id;
       if (work.native_session_id) snapshot.native_session_id = work.native_session_id;
-      if (work.state === "outcome_uncertain") {
-        snapshot.fenced = true;
-        snapshot.fence_reason ??= "outcome_uncertain";
-      }
+      if (work.state === "outcome_uncertain") fence(snapshot.fence_reason ?? "outcome_uncertain");
       break;
     }
     case "request.accepted":
@@ -73,10 +75,7 @@ export function applyGripEvent(previous: GripProjection, event: GripEvent): Grip
         next.requests = [...previous.requests.filter(record => record.request_id !== request.request_id), request];
       }
       if (event.event_type === "request.accepted") snapshot.effective_model_id = request.effective_model_id;
-      if (request.receipt.state === "outcome_uncertain") {
-        snapshot.fenced = true;
-        snapshot.fence_reason = request.receipt.detail_code ?? "outcome_uncertain";
-      }
+      if (request.receipt.state === "outcome_uncertain") fence(request.receipt.detail_code ?? "outcome_uncertain");
       break;
     }
     case "decision.requested":

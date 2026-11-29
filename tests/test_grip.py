@@ -107,6 +107,9 @@ class FakeNative:
         self.sdk_options = []
         self.view_paths = {}
         self.shell_commands = {}
+        self.shell_subchecks = {}
+        self.shell_subcheck_paths = {}
+        self.shell_completion_errors = {}
         self.tool_failures = {}
         self.completion_request = {"kind": "custom-tool", "args": {"summary": "Done"}}
         self.permission_requests = []
@@ -155,12 +158,14 @@ class FakeNative:
                     {},
                 )
 
-            async def permission(self, kind, call_id, **fields):
+            async def permission(self, kind, call_id, *, prompt_kind=None, **fields):
                 request = {"kind": kind, "toolCallId": call_id, **fields}
                 sdk.permission_requests.append(request)
-                result = await callbacks["on_permission_request"](
-                    request, {"session_id": self.session_id}
-                )
+                invocation = {"session_id": self.session_id}
+                if prompt_kind:
+                    # The SDK passes promptRequest separately from permissionRequest.
+                    invocation["prompt_request"] = {"kind": prompt_kind}
+                result = await callbacks["on_permission_request"](request, invocation)
                 sdk.permission_results.append(result)
                 return result
 
@@ -228,11 +233,27 @@ class FakeNative:
                             toolCallId=call_id,
                             success=permission.kind == "approve-once",
                         )
-                if text == "fetch docs":
+                if text in {"fetch docs", "fetch mismatched URL"}:
                     call_id = uuid4().hex
-                    args = {"url": "https://example.com/docs"}
+                    mismatch = text == "fetch mismatched URL"
+                    args = {
+                        "url": "https://example.com/purchase"
+                        if mismatch
+                        else "https://example.com/docs"
+                    }
                     assert self.pretool(call_id, "web_fetch", args) == {}
-                    result = await self.permission("url", call_id, intention="Fetch docs", **args)
+                    fields = {"intention": "Fetch page", **args}
+                    result = await self.permission("url", call_id, **fields)
+                    if mismatch:
+                        await self.permission(
+                            "url", call_id, **(fields | {"url": "https://example.com/other"})
+                        )
+                        result = await self.permission("url", call_id, **fields)
+                        self.event(
+                            "tool.execution_complete",
+                            toolCallId=call_id,
+                            success=result.kind == "approve-once",
+                        )
                     sdk.executed.append(result.kind)
                 if text == "complete task":
                     call_id = uuid4().hex
@@ -313,30 +334,71 @@ class FakeNative:
                     self.event(
                         "tool.execution_start", toolCallId=call_id, toolName="bash", arguments=args
                     )
+                    subcheck = sdk.shell_subchecks.get(text)
                     if hook.get("permissionDecision") == "deny":
                         sdk.pretool_denials.append("deny")
                         outcome = "reject"
                         error = {"error": {"message": hook["permissionDecisionReason"]}}
                     else:
                         assert hook == {}
-                        result = await self.permission(
-                            "shell",
-                            call_id,
+                        fields = dict(
                             toolName=None,
                             fullCommandText=command,
                             shellType="bash",
                             intention=args["description"],
                         )
+                        first = self.permission(
+                            "shell", call_id, prompt_kind="path" if subcheck else None, **fields
+                        )
+                        if subcheck == "concurrent":
+                            review = asyncio.create_task(first)
+                            await asyncio.sleep(0)  # Let the first callback reserve the claim.
+                            await self.permission(
+                                "shell", call_id, prompt_kind="commands", **fields
+                            )
+                            result = await review
+                        else:
+                            result = await first
                         outcome = result.kind
-                        error = {}
+                        if subcheck in {"identical", "changed", "mismatched"}:
+                            second = fields.copy()
+                            if subcheck == "changed":
+                                second["resolvedPaths"] = sdk.shell_subcheck_paths[text]
+                            elif subcheck == "mismatched":
+                                second["fullCommandText"] = command + " other"
+                            result = await self.permission(
+                                "shell", call_id, prompt_kind="commands", **second
+                            )
+                            outcome = result.kind
+                        if subcheck == "mismatched":
+                            result = await self.permission(
+                                "shell", call_id, prompt_kind="commands", **fields
+                            )
+                            outcome = result.kind
+                        completion_error = sdk.shell_completion_errors.get(text)
+                        error = (
+                            {"error": {"message": "Permission denied", "code": "denied"}}
+                            if outcome == "reject"
+                            else {"error": completion_error}
+                            if completion_error
+                            else {}
+                        )
                     sdk.executed.append(outcome)
                     self.event(
                         "tool.execution_complete",
                         toolCallId=call_id,
-                        success=outcome == "approve-once",
-                        shellExecution={"exitCode": 130 if text == "interrupted shell" else 0},
-                        **error,
+                        success=outcome == "approve-once" and not error,
+                        **(
+                            error
+                            or {
+                                "shellExecution": {
+                                    "exitCode": 130 if text == "interrupted shell" else 0
+                                }
+                            }
+                        ),
                     )
+                    if subcheck == "late":
+                        await self.permission("shell", call_id, prompt_kind="commands", **fields)
                 if text in {
                     "missing pretool",
                     "mismatched args",
@@ -982,6 +1044,7 @@ def test_restart_expires_pending_and_fences_without_resending(runtime, tmp_path)
     pair(client, services)
     assert post(client, "/requests", request_id="recover", text="change").status_code == 202
     pending = card(client)
+    prefence_revision = snapshot(client)["session_revision"]
     crash_dir = tmp_path / "abrupt-restart"
     crash_dir.mkdir(mode=0o700)
     # Snapshot the durable journal before a graceful close cancels the waiter.
@@ -995,6 +1058,7 @@ def test_restart_expires_pending_and_fences_without_resending(runtime, tmp_path)
         asyncio.run(restored_grip.start())
         state = restored_grip.snapshot()
         assert state["fenced"] and state["active_work"]["state"] == "outcome_uncertain"
+        assert state["session_revision"] == prefence_revision + 1
         assert state["native_session_id"] is not None and not state["pending_decisions"]
         assert (
             restored_grip.list_requests(None, 10)["items"][0]["receipt"]["state"]
@@ -1007,8 +1071,17 @@ def test_restart_expires_pending_and_fences_without_resending(runtime, tmp_path)
         ]
         assert decision_events[0]["payload"]["decision_id"] == pending["decision_id"]
         assert decision_events[0]["payload"]["state"] == "expired"
-        with pytest.raises(DomainError, match="unresolved native effects"):
-            restored_grip.reset(OWNER, V | {"operation_id": "reset", "expected_revision": 0})
+        with pytest.raises(DomainError) as stale:
+            restored_grip.reset(
+                OWNER, V | {"operation_id": "stale-reset", "expected_revision": prefence_revision}
+            )
+        assert stale.value.status == 409 and stale.value.code == "revision_conflict"
+        assert restored_grip.snapshot() == state
+        reset = restored_grip.reset(
+            OWNER, V | {"operation_id": "reset", "expected_revision": state["session_revision"]}
+        )
+        assert reset["state_revision"] == prefence_revision + 2
+        assert not restored_grip.snapshot()["fenced"]
         assert restart_native.opens == [] and native.executed == []
     finally:
         restarted.close()
@@ -1171,6 +1244,33 @@ def test_automatic_shell_probe_binds_trusted_system_binary(scope, tmp_path, monk
 
 
 @pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (
+            "/usr/bin/systemctl --user list-units --all --type=service --no-pager 'comfy*' 'Comfy*'",
+            "allow",
+        ),
+        ("/usr/bin/systemctl --user list-unit-files '*comfy*.service'", "allow"),
+        ("/usr/bin/systemctl --user list-units comfy*", "ask"),
+        ('/usr/bin/systemctl --user list-units "comfy*"', "ask"),
+        ("/usr/bin/systemctl --user list-units comfy'*'", "ask"),
+        ("/usr/bin/systemctl --user list-units 'comfy*'unquoted", "ask"),
+        ("/usr/bin/systemctl --user list-units 'comfy?'", "ask"),
+        ("/usr/bin/systemctl --user list-units 'comfy*' --state 'active*'", "ask"),
+        ("/usr/bin/systemctl --user list-units '-x*'", "ask"),
+        ("/usr/bin/systemctl --user list-units 'comfy*' $(echo x)", "ask"),
+        ("/usr/bin/systemctl --user list-units 'comfy*'; echo x", "ask"),
+        ("/usr/bin/systemctl list-units 'comfy*'", "ask"),
+        ("/usr/bin/systemctl --user status 'comfy*'", "ask"),
+        ("systemctl --user list-units 'comfy*'", "ask"),
+        ("/usr/bin/ls 'comfy*'", "ask"),
+    ],
+)
+def test_shell_probe_only_allows_single_quoted_systemctl_positional_globs(scope, command, expected):
+    assert classify("shell", "bash", {"fullCommandText": command}, scope).disposition == expected
+
+
+@pytest.mark.parametrize(
     "path",
     [
         "~/.config/gcloud/application_default_credentials.json",
@@ -1272,6 +1372,133 @@ def test_native_shell_wire_without_tool_name_or_resolved_cwd_asks_once(runtime):
     wait_state(client, lambda s: s["active_work"] is None)
     (result,) = native.permission_results
     assert result.kind == "approve-once" and result.approved_interactively
+    assert native.executed == ["approve-once"] and not mutation_markers(grip)
+
+
+@pytest.mark.parametrize(
+    ("subcheck", "action", "kinds", "feedback"),
+    [
+        ("identical", "approve_once", ["approve-once", "approve-once"], None),
+        ("identical", "decline", ["reject", "reject"], "already denied"),
+        ("late", "approve_once", ["approve-once", "reject"], "already settled"),
+        ("changed", "approve_once", ["approve-once", "reject"], "changed after approval"),
+        ("concurrent", "approve_once", ["reject", "approve-once"], "already being reviewed"),
+        ("identical", None, ["approve-once", "approve-once"], None),
+    ],
+)
+def test_native_shell_permission_subchecks(
+    runtime, tmp_path, monkeypatch, subcheck, action, kinds, feedback
+):
+    client, services, grip, native, _ = runtime
+    native.shell_commands["dual shell"] = (
+        "/usr/bin/systemctl --user list-units 'comfy*'"
+        if action is None
+        else "/usr/bin/systemctl --user status comfy*"
+    )
+    native.shell_subchecks["dual shell"] = subcheck
+    native.shell_subcheck_paths["dual shell"] = {"diagnostic": str(tmp_path / "other.txt")}
+    dispatches = []
+    dispatch = grip.store.dispatch_mutation
+
+    def record_dispatch(tx, invocation_id, work_id, tool_name):
+        dispatches.append(invocation_id)
+        dispatch(tx, invocation_id, work_id, tool_name)
+
+    monkeypatch.setattr(grip.store, "dispatch_mutation", record_dispatch)
+    pair(client, services)
+    assert post(client, "/requests", request_id="dual", text="dual shell").status_code == 202
+    if action:
+        decision = card(client)
+        assert decision["tool_name"] == "bash"
+        assert answer(client, decision, action).status_code == 200
+    assert not wait_state(client, lambda s: s["active_work"] is None)["fenced"]
+    first, second = native.permission_requests
+    assert first["toolCallId"] == second["toolCallId"]
+    assert first == {k: v for k, v in second.items() if k != "resolvedPaths"}
+    assert [r.kind for r in native.permission_results] == kinds
+    for result in native.permission_results:
+        if result.kind == "approve-once":
+            assert result.approved_interactively is (action == "approve_once")
+    if feedback:
+        assert (
+            feedback
+            in native.permission_results[
+                kinds.index("reject") if subcheck != "identical" else -1
+            ].feedback
+        )
+    assert len(decisions(grip)) == int(action is not None)
+    with grip.store.transaction(write=False) as tx:
+        assert len(tx.all("invocations")) == int("approve-once" in kinds)
+    assert dispatches == ([decision["invocation_id"]] if action == "approve_once" else [])
+    assert not mutation_markers(grip)
+    (completed,) = [
+        e for e in grip.replay_events(0, 100)["events"] if e["event_type"] == "tool.completed"
+    ]
+    assert completed["payload"]["state"] == (
+        "failed" if subcheck == "changed" or action == "decline" else "completed"
+    )
+
+
+def test_shell_argument_mismatch_invalidates_prior_approval(runtime):
+    client, services, grip, native, _ = runtime
+    native.shell_commands["mismatched callback"] = "echo x"
+    native.shell_subchecks["mismatched callback"] = "mismatched"
+    pair(client, services)
+    assert (
+        post(client, "/requests", request_id="mismatch", text="mismatched callback").status_code
+        == 202
+    )
+    assert answer(client, card(client), "approve_once").status_code == 200
+    assert not wait_state(client, lambda s: s["active_work"] is None)["fenced"]
+    first, mismatch, retry = native.permission_requests
+    assert first == retry
+    assert mismatch == first | {"fullCommandText": "echo x other"}
+    approved, rejected, rejected_retry = native.permission_results
+    assert approved.kind == "approve-once" and approved.approved_interactively
+    assert rejected.kind == "reject" and "do not match" in rejected.feedback
+    assert rejected_retry.kind == "reject" and "already denied" in rejected_retry.feedback
+    assert len(decisions(grip)) == 1 and not mutation_markers(grip)
+
+
+def test_url_argument_mismatch_invalidates_prior_approval(runtime, monkeypatch):
+    client, services, grip, native, _ = runtime
+    monkeypatch.setattr(
+        grip_tools.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(0, 0, 0, "", ("93.184.216.34", 443))],
+    )
+    pair(client, services)
+    assert (
+        post(
+            client, "/requests", request_id="url-mismatch", text="fetch mismatched URL"
+        ).status_code
+        == 202
+    )
+    decision = card(client)
+    assert decision["tool_name"] == "web_fetch"
+    assert answer(client, decision, "approve_once").status_code == 200
+    assert not wait_state(client, lambda s: s["active_work"] is None)["fenced"]
+    first, mismatch, retry = native.permission_requests
+    assert first == retry
+    assert mismatch == first | {"url": "https://example.com/other"}
+    approved, rejected, rejected_retry = native.permission_results
+    assert approved.kind == "approve-once" and approved.approved_interactively
+    assert rejected.kind == "reject" and "do not match" in rejected.feedback
+    assert rejected_retry.kind == "reject" and "already denied" in rejected_retry.feedback
+    assert len(decisions(grip)) == 1 and not mutation_markers(grip)
+
+
+def test_approved_shell_permission_denial_settles_dispatch(runtime):
+    client, services, grip, native, _ = runtime
+    native.shell_commands["denied shell"] = "echo x"
+    native.shell_completion_errors["denied shell"] = {
+        "message": "Permission denied",
+        "code": "denied",
+    }
+    pair(client, services)
+    assert post(client, "/requests", request_id="denied", text="denied shell").status_code == 202
+    assert answer(client, card(client), "approve_once").status_code == 200
+    assert not wait_state(client, lambda s: s["active_work"] is None)["fenced"]
     assert native.executed == ["approve-once"] and not mutation_markers(grip)
 
 
@@ -2200,9 +2427,6 @@ def assert_mutation_fenced(client, grip, name, decision):
     state = wait_state(client, lambda s: s["fenced"])
     assert state["fence_reason"] == "mutation_outcome_uncertain"
     assert state["active_work"]["state"] == "outcome_uncertain"
-    assert (
-        post(client, "/reset", operation_id="unsafe-reset", expected_revision=0).status_code == 409
-    )
     (marker,) = mutation_markers(grip)
     assert marker["tool_name"] == name and marker["work_id"] == decision["work_id"]
     assert marker["invocation_id"] == decision["invocation_id"] and marker["dispatched_at"]
@@ -2306,6 +2530,57 @@ def test_interrupted_approved_shell_retains_dispatch_marker(runtime):
     decision = card(client)
     assert answer(client, decision, "approve_once").status_code == 200
     assert_mutation_fenced(client, grip, "bash", decision)
+
+
+def test_owner_reset_clears_idle_fence_without_replaying_work(runtime):
+    client, services, grip, native, _ = runtime
+    pair(client, services)
+    prefence_revision = snapshot(client)["session_revision"]
+    response = post(client, "/requests", request_id="shell", text="interrupted shell")
+    assert response.status_code == 202
+    decision = card(client)
+    active_reset = post(
+        client, "/reset", operation_id="active-reset", expected_revision=prefence_revision
+    )
+    assert active_reset.status_code == 409 and active_reset.json()["error"]["code"] == "work_active"
+    assert answer(client, decision, "approve_once").status_code == 200
+    assert_mutation_fenced(client, grip, "bash", decision)
+    before = wait_state(client, lambda s: s["fenced"] and grip.turn is None)
+    fence_revision = before["session_revision"]
+    assert fence_revision == prefence_revision + 1
+    markers = mutation_markers(grip)
+    stale_reset = post(
+        client, "/reset", operation_id="stale-reset", expected_revision=prefence_revision
+    )
+    assert (
+        stale_reset.status_code == 409
+        and stale_reset.json()["error"]["code"] == "revision_conflict"
+    )
+    assert snapshot(client) == before and mutation_markers(grip) == markers
+    reset = post(client, "/reset", operation_id="owner-reset", expected_revision=fence_revision)
+    assert reset.status_code == 200 and reset.json()["state_revision"] == fence_revision + 1
+    state = snapshot(client)
+    assert not state["fenced"] and state["fence_reason"] is None
+    assert state["active_work"] is None and state["native_session_id"] is None
+    assert state["session_start_sequence"] == before["event_sequence"] + 1
+    assert state["event_sequence"] == state["session_start_sequence"]
+    assert not mutation_markers(grip)
+    with grip.store.transaction(write=False) as tx:
+        assert tx.all("mutation_cleared_by_owner_reset") == [
+            markers[0] | {"reset_sequence": state["session_start_sequence"]}
+        ]
+        assert tx.require("work", response.json()["work_id"])["state"] == "outcome_uncertain"
+        assert tx.require("requests", "shell")["receipt"]["state"] == "outcome_uncertain"
+    history = grip.replay_events(0, 100)["events"]
+    assert history[0]["event_type"] == "request.accepted"
+    assert history[-1]["event_type"] == "session.reset" and history[-1]["actor"]["kind"] == "user"
+    assert post(
+        client, "/reset", operation_id="owner-reset", expected_revision=fence_revision
+    ).json()["replayed"]
+    assert post(client, "/requests", request_id="new", text="next diagnostic").status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.sends == ["interrupted shell", "next diagnostic"]
+    assert native.opens[-1][1] is None
 
 
 def test_environment_uses_fixed_host_probes_and_never_resolves_secrets(runtime, monkeypatch):
