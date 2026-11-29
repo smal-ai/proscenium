@@ -35,18 +35,24 @@ from proscenium.copilot.native import (
     is_blendswap_mcp_configured,
 )
 from proscenium.operator.diagnostics import doctor_checks
+from proscenium.previews.config import Rendering
 from proscenium.projects.importer import import_project
+from proscenium.providers.service import ProviderService
 from proscenium.services import Services
 
 from . import files
 from .policy import (
     SELF_RESTART,
+    SYSTEM_BIN_DIRS,
     PolicyResult,
     Scope,
     classify,
+    credential_key,
     credential_text,
+    find_trusted_system_binary,
     is_proscenium_unit,
     is_proscenium_unit_path,
+    sanitise_text,
     systemd_configuration_aliases,
     systemd_write_target,
 )
@@ -157,14 +163,11 @@ def _failure(message: str, *, code: str = "invalid_request", status: int = 422) 
 def safe_value(value: Any) -> Any:
     """Keep named secrets and credential-looking strings out of model-facing summaries."""
     if isinstance(value, dict):
-        return {key: safe_value(item) for key, item in value.items() if not credential_text(key)}
+        return {key: safe_value(item) for key, item in value.items() if not credential_key(key)}
     if isinstance(value, (tuple, list)):
         return [safe_value(item) for item in value]
     if isinstance(value, str):
-        lines = value.splitlines(keepends=True)
-        if "PRIVATE KEY-----" in value:
-            return "[redacted]"
-        return "".join("[redacted]\n" if credential_text(line) else line for line in lines)
+        return sanitise_text(value)
     return value
 
 
@@ -209,12 +212,15 @@ def build_scope(services: Services) -> Scope:
 
 
 def _run(*args: str) -> subprocess.CompletedProcess[str]:
+    executable = find_trusted_system_binary(args[0])
+    if executable is None:
+        raise FileNotFoundError("Verified system diagnostic binary is unavailable")
+    args = (str(executable), *args[1:])
     environment = {
         name: os.environ[name]
         for name in (
             "HOME",
             "USER",
-            "PATH",
             "LANG",
             "XDG_RUNTIME_DIR",
             "DBUS_SESSION_BUS_ADDRESS",
@@ -224,11 +230,12 @@ def _run(*args: str) -> subprocess.CompletedProcess[str]:
         if name in os.environ
     }
     environment.update(
+        PATH=os.pathsep.join(map(str, SYSTEM_BIN_DIRS)),
         GIT_OPTIONAL_LOCKS="0",
         GIT_TERMINAL_PROMPT="0",
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL="/dev/null",
-        SYSTEMD_PAGER="cat",
+        SYSTEMD_PAGER="",
     )
     return subprocess.run(
         args,
@@ -252,13 +259,15 @@ def _probe(*args: str) -> subprocess.CompletedProcess[str] | None:
 
 def _identity(path: Path) -> list[str] | None:
     try:
-        info = path.stat()
-        return [
-            str(v)
-            for v in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-        ]
+        return _file_identity(path.stat())
     except FileNotFoundError:
         return None
+
+
+def _file_identity(info: os.stat_result) -> list[str]:
+    return [
+        str(v) for v in (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    ]
 
 
 def _bounded_file(path: Path, limit: int = 1024 * 1024) -> bytes:
@@ -322,12 +331,27 @@ _UNIT_PROPERTIES = (
     "SubState",
     "FragmentPath",
     "DropInPaths",
+    "Environment",
+    "WorkingDirectory",
     *_UNIT_EXECS,
     *_UNIT_DEPENDENCIES,
 )
 _UNIT_EFFECT = re.compile(
-    r"(?i)proscenium|(?:^|[^\w])(?:systemctl|pkill|killall|uvicorn)(?:$|[^\w])"
+    r"(?i)proscenium|(?:^|[^\w])(?:systemctl|pkill|killall|kill|uvicorn)(?:$|[^\w])"
 )
+_EXEC_META = re.compile(r"[;&|<>`$%\\\n\r{}()]")
+_SHELL_INTERPRETERS = {"sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"}
+_EXEC_WRAPPERS = {"env", "busybox"}
+_LANGUAGE_INTERPRETER = re.compile(
+    r"(?:perl|ruby|php|lua|luajit|tclsh|wish|python|pypy|node|julia|rscript|pwsh|osascript|deno|bun)[\w.-]*"
+)
+_AWK_INTERPRETERS = {"awk", "gawk", "mawk", "nawk"}
+_INLINE_CODE_OPTION = re.compile(r"-[eEc].*|--(?:eval|exec)(?:=.*)?")
+_INSTALL_TARGETS = {"default.target", "graphical-session.target"}
+_IMPLICIT_DEPENDENCIES = {
+    "Conflicts": {"shutdown.target"},
+    "Requires": {"basic.target", "sysinit.target"},
+}
 
 
 def _unit_denied() -> GripToolError:
@@ -338,45 +362,187 @@ def _unit_denied() -> GripToolError:
     )
 
 
-def _audited_exec(command: str) -> bool:
-    # Do not infer independence from a filename or scan one script while
-    # ignoring its imports and subprocesses. Only these fixed binaries/args
-    # have a known non-propagating effect. Other services need the human CLI.
-    return bool(re.fullmatch(r"/(?:usr/)?bin/(?:true|false|sleep [0-9]{1,6})", command))
+def _reviewable_exec(command: str) -> list[str]:
+    if _EXEC_META.search(command) or _UNIT_EFFECT.search(command) or credential_text(command):
+        raise _unit_denied()
+    try:
+        argv = shlex.split(command)
+        path = Path(argv[0]) if argv else Path()
+        resolved = path.resolve()
+        if (
+            not path.is_absolute()
+            or ".." in path.parts
+            or path.name in _EXEC_WRAPPERS
+            or resolved.name in _EXEC_WRAPPERS
+            or any(_INLINE_CODE_OPTION.fullmatch(arg) for arg in argv[1:])
+            or _UNIT_EFFECT.search(str(resolved))
+            or credential_text(str(resolved))
+        ):
+            raise _unit_denied()
+        return argv
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _unit_denied() from exc
 
 
-def _check_unit_file(path: Path) -> str:
+def _execution_source(path: Path, *, executable: bool) -> dict[str, Any]:
+    # Bounded reads of the same fd used for the identity. Reject special
+    # files before opening and confirm the opened inode is still regular.
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise _unit_denied()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or (executable and not os.access(path, os.X_OK)):
+            raise _unit_denied()
+        full = info.st_size <= 16 * 1024 * 1024
+        content = stream.read(info.st_size + 1 if full else 1024 * 1024)
+        identity = _file_identity(info)
+        if (full and len(content) != info.st_size) or identity != _file_identity(
+            os.fstat(stream.fileno())
+        ):
+            raise _unit_denied()
+    try:
+        text = content.decode("utf-8") if b"\x00" not in content else None
+    except UnicodeError:
+        text = None
+    if content.startswith(b"#!") and text is None:
+        raise _unit_denied()
+    if text is not None and (
+        info.st_size > 1024 * 1024 or _UNIT_EFFECT.search(text) or credential_text(text)
+    ):
+        raise _unit_denied()
+    return {
+        "identity": identity,
+        "kind": "text" if text is not None else "binary",
+        "sha256" if full else "head_sha256": hashlib.sha256(content).hexdigest(),
+    }
+
+
+def _interpreter_entrypoint(names: set[str], args: list[str]) -> str | None:
+    if not (
+        names & (_SHELL_INTERPRETERS | _AWK_INTERPRETERS)
+        or any(_LANGUAGE_INTERPRETER.fullmatch(name) for name in names)
+    ):
+        return None
+
+    # AWK and PowerShell can treat an unflagged positional argument as code.
+    # Require explicit file selection. Deno and Bun need their run subcommand.
+    if names & _AWK_INTERPRETERS:
+        if not args or args.pop(0) != "-f":
+            raise _unit_denied()
+    elif any(name.startswith("pwsh") for name in names):
+        if not args or args.pop(0).lower() != "-file":
+            raise _unit_denied()
+    elif any(name.startswith(("deno", "bun")) for name in names):
+        if not args or args.pop(0) != "run":
+            raise _unit_denied()
+    else:
+        # Do not admit inline code, module execution, preloads or stdin. Only
+        # these known options may precede a direct script file.
+        if any(name.startswith(("python", "pypy")) for name in names):
+            while args and args[0] in {"-u", "-B", "-I", "-O", "-OO", "-s", "-S", "-P"}:
+                args.pop(0)
+        elif any(name.startswith("node") for name in names) and args[:1] == ["--no-warnings"]:
+            args.pop(0)
+        if args[:1] == ["--"]:
+            args.pop(0)
+
+    if not args or not args[0] or args[0].startswith("-"):
+        raise _unit_denied()
+    return args[0]
+
+
+def _execution_sources(
+    commands: dict[str, list[str]], directory: str, scope: Scope
+) -> tuple[dict[str, Any], dict[str, str]]:
+    cwd = Path(directory) if directory else Path.home()
+    if not cwd.is_absolute() or ".." in cwd.parts:
+        raise _unit_denied()
+    sources: dict[str, Any] = {}
+    paths: dict[str, str] = {}
+
+    def bind(logical: Path, *, executable: bool = False, entrypoint: bool = False) -> Path:
+        path = scope.path(str(logical), allow_system_hardlinks=executable)
+        if _UNIT_EFFECT.search(str(path)) or credential_text(str(path)) or len(paths) >= 64:
+            raise _unit_denied()
+        if executable and not os.access(path, os.X_OK):
+            raise _unit_denied()
+        if str(path) not in sources:
+            sources[str(path)] = _execution_source(path, executable=executable)
+        if entrypoint and sources[str(path)]["kind"] != "text":
+            raise _unit_denied()
+        paths[str(logical)] = str(path)
+        return path
+
+    for invocations in commands.values():
+        for command in invocations:
+            exe, *args = _reviewable_exec(command)
+            binary = bind(Path(exe), executable=True)
+            if entrypoint := _interpreter_entrypoint(
+                {Path(exe).name.lower(), binary.name.lower()}, args
+            ):
+                bind(cwd / entrypoint, entrypoint=True)
+            else:
+                for arg in args:
+                    if not arg.startswith("-") and (candidate := cwd / arg).is_file():
+                        bind(candidate)
+                        break
+    return sources, paths
+
+
+@dataclass(frozen=True)
+class UnitText:
+    commands: dict[str, list[str]]
+    directory: str | None
+    reset_commands: set[str]
+
+
+def _read_unit_file(path: Path) -> tuple[str, UnitText]:
     content = _bounded_file(path, 64 * 1024)
-    _validate_unit_text(content.decode("utf-8"))
-    return hashlib.sha256(content).hexdigest()
+    return hashlib.sha256(content).hexdigest(), _validate_unit_text(content.decode("utf-8"))
 
 
-def _validate_unit_text(text: str) -> None:
+def _validate_unit_text(text: str) -> UnitText:
     if len(text.encode()) > 64 * 1024:
         raise _unit_denied()
     if _UNIT_EFFECT.search(text):
         raise _failure(SELF_RESTART, code="permission_denied", status=403)
+    if credential_text(text):
+        raise _unit_denied()
     allowed = {
         "Unit": {"Description", "Documentation", "After", "Before", *_UNIT_DEPENDENCIES},
         "Service": {
             "Type",
+            "WorkingDirectory",
+            "Environment",
             "Restart",
             "RestartSec",
             "TimeoutStartSec",
             "TimeoutStopSec",
             "RemainAfterExit",
+            "StandardOutput",
+            "StandardError",
+            "MemoryMax",
+            "CPUQuota",
             *_UNIT_EXECS,
         },
         "Install": {"WantedBy", "RequiredBy", "Alias"},
     }
     section = ""
+    commands: dict[str, list[str]] = {}
+    directory: str | None = None
+    reset_commands: set[str] = set()
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
             if line.endswith("\\"):
                 raise _unit_denied()
             continue
-        if not line.isprintable() or any(c in line for c in "\\%$"):
+        if (
+            not line.isprintable()
+            or any(c in line for c in "\\$")
+            or ("%" in line and not re.fullmatch(r"CPUQuota\s*=\s*[0-9]+(?:\.[0-9]+)?%", line))
+        ):
             raise _unit_denied()
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1]
@@ -387,12 +553,31 @@ def _validate_unit_text(text: str) -> None:
         key, value = key.strip(), value.strip()
         if not equal or key not in allowed.get(section, set()):
             raise _unit_denied()
-        if value and (
-            section == "Install"
-            or key in _UNIT_DEPENDENCIES
-            or (key in _UNIT_EXECS and not _audited_exec(value))
-        ):
+        if key == "WorkingDirectory":
+            directory = value  # Empty clears the setting. None means it was not specified.
+        if not value:
+            if key in _UNIT_EXECS:
+                reset_commands.add(key)
+                commands.pop(key, None)
+            continue
+        if key == "WantedBy" and set(value.split()) <= _INSTALL_TARGETS:
+            continue
+        if section == "Install" or key in _UNIT_DEPENDENCIES:
             raise _unit_denied()
+        if key in _UNIT_EXECS:
+            _reviewable_exec(value)
+            commands.setdefault(key, []).append(value)
+        if key in {"StandardOutput", "StandardError"} and value not in {
+            "inherit",
+            "null",
+            "journal",
+            "journal+console",
+            "kmsg",
+            "kmsg+console",
+            "tty",
+        }:
+            raise _unit_denied()
+    return UnitText(commands, directory, reset_commands)
 
 
 def _unit_state(unit: str, scope: Scope, *, allow_linked_sources: bool = False) -> dict[str, Any]:
@@ -425,39 +610,70 @@ def _unit_state(unit: str, scope: Scope, *, allow_linked_sources: bool = False) 
         or not fields["ExecStart"]
     ):
         raise _unit_denied()
-    if any(
-        _UNIT_EFFECT.search(fields[key])
-        for key in ("Id", "Names", "FragmentPath", "DropInPaths", *_UNIT_DEPENDENCIES, *_UNIT_EXECS)
-    ):
+    reviewed = (
+        "Id",
+        "Names",
+        "FragmentPath",
+        "DropInPaths",
+        "Environment",
+        "WorkingDirectory",
+        *_UNIT_DEPENDENCIES,
+        *_UNIT_EXECS,
+    )
+    if any(_UNIT_EFFECT.search(fields[key]) for key in reviewed):
         raise _failure(SELF_RESTART, code="permission_denied", status=403)
+    if any(credential_text(fields[key]) for key in reviewed):
+        raise _unit_denied()
+    commands: dict[str, list[str]] = {}
     for key in _UNIT_EXECS:
         if fields[key]:
-            match = re.fullmatch(r"\{ path=([^ ;]+) ; argv\[\]=([^;]+) ; [^{}]+ \}", fields[key])
-            if (
-                match is None
-                or not _audited_exec(match[2].strip())
-                or match[1] != match[2].split()[0]
-            ):
-                raise _unit_denied()
+            commands[key] = []
+            for entry in re.split(r"(?<=\})\s*;?\s*(?=\{)", fields[key]):
+                match = re.fullmatch(r"\{ path=([^ ;]+) ; argv\[\]=([^;]+) ; [^{}]+ \}", entry)
+                if match is None or match[1] != _reviewable_exec(match[2])[0]:
+                    raise _unit_denied()
+                commands[key].append(match[2].strip())
     # Without a verified dependency closure, another unit could propagate a
     # stop or start back to Proscenium through an innocuous alias.
-    if any(fields[key] for key in _UNIT_DEPENDENCIES):
+    if any(
+        set(fields[key].split()) - _IMPLICIT_DEPENDENCIES.get(key, set())
+        for key in _UNIT_DEPENDENCIES
+    ):
         raise _unit_denied()
     try:
         sources = {}
+        unit_files = []
         for raw in (fields["FragmentPath"], *shlex.split(fields["DropInPaths"])):
+            logical = Path(raw)
+            if not logical.is_absolute() or ".." in logical.parts:
+                raise _unit_denied()
+            systemd_write_target(logical)
             if allow_linked_sources:
-                logical = Path(raw)
-                if not logical.is_absolute() or ".." in logical.parts:
-                    raise _unit_denied()
-                systemd_write_target(logical)
                 path = scope.path(raw)
             else:
                 path = _real_source(raw, scope)
-            if is_proscenium_unit_path(path):
+            if is_proscenium_unit_path(path) or _UNIT_EFFECT.search(str(path)):
                 raise _unit_denied()
-            sources[str(path)] = {"sha256": _check_unit_file(path), "identity": _identity(path)}
-        fields["sources"] = sources
+            systemd_write_target(path)
+            digest, unit_text = _read_unit_file(path)
+            unit_files.append((logical, path, unit_text))
+            sources[str(path)] = {"sha256": digest, "identity": _identity(path)}
+        exec_sources, exec_paths = _execution_sources(commands, fields["WorkingDirectory"], scope)
+        if sources.keys() & exec_sources.keys():
+            raise _unit_denied()
+        fields["sources"] = sources | exec_sources
+        fields["unit_files"] = unit_files
+        fields["exec_commands"] = commands
+        fields["definition"] = hashlib.sha256(
+            canonical(
+                {
+                    **{key: fields[key] for key in reviewed if key not in _UNIT_EXECS},
+                    "sources": fields["sources"],
+                    "executable_paths": exec_paths,
+                    "exec_commands": commands,
+                }
+            )
+        ).hexdigest()
     except (OSError, ValueError, UnicodeError) as exc:
         raise _unit_denied() from exc
     return fields
@@ -538,6 +754,36 @@ def _loaded_unit_sources() -> tuple[_UnitSource, ...]:
     return tuple(references)
 
 
+def _edited_unit_sources(
+    unit_files: list[tuple[Path, Path, UnitText]],
+    target: Path,
+    source: Path,
+    proposed: UnitText,
+    scope: Scope,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    # The first file is the main fragment. Replace the exact file in the
+    # stack, retaining all other directives and drop-ins in systemd order.
+    fragment, *dropins = [
+        (logical, proposed if resolved == target else text)
+        for logical, resolved, text in unit_files
+    ]
+    if not any(resolved == target for _, resolved, _ in unit_files):
+        dropins.append((source, proposed))
+    if len({path.name for path, _ in dropins}) != len(dropins):
+        raise _unit_denied()  # Do not guess same-name drop-in precedence.
+
+    directory = ""  # An unset user-unit working directory defaults to HOME.
+    commands: dict[str, list[str]] = {}
+    for _, text in (fragment, *sorted(dropins, key=lambda row: row[0].name)):
+        if text.directory is not None:
+            directory = text.directory
+        for key in text.reset_commands:
+            commands.pop(key, None)
+        for key, values in text.commands.items():
+            commands.setdefault(key, []).extend(values)
+    return _execution_sources(commands, directory, scope)
+
+
 def _systemd_write_evidence(
     scope: Scope, target: Path, *, existed: bool, content: str
 ) -> dict[str, Any]:
@@ -553,9 +799,10 @@ def _systemd_write_evidence(
             sources.add(loaded)
     if not sources:
         return {}
-    _validate_unit_text(content)
+    proposed = _validate_unit_text(content)
     units = {}
     aliases = []
+    proposed_sources = {}
     for ref in sorted(
         sources, key=lambda source: (source.unit, str(source.source), source.fragment)
     ):
@@ -569,9 +816,25 @@ def _systemd_write_evidence(
         ):
             raise _unit_denied()
         aliases.append({"unit": ref.unit, "source": str(ref.source), "fragment": ref.fragment})
+        if ref.unit not in proposed_sources:
+            try:
+                proposed_sources[ref.unit] = _edited_unit_sources(
+                    current["unit_files"], target, ref.source, proposed, scope
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise _unit_denied() from exc
     return {
         "unit_sources": aliases,
-        "unit_definitions": hashlib.sha256(canonical(units)).hexdigest(),
+        "proposed_sources": proposed_sources,
+        "unit_definitions": {name: state["definition"] for name, state in units.items()},
+        "unit_commands": [
+            f"FragmentPath: {state['FragmentPath']}\n"
+            + "\n".join(
+                f"Loaded ExecStart: {command}" for command in state["exec_commands"]["ExecStart"]
+            )
+            for state in units.values()
+        ]
+        + [f"Proposed ExecStart: {command}" for command in proposed.commands.get("ExecStart", ())],
     }
 
 
@@ -594,9 +857,16 @@ def _config_plan(scope: Scope, updates: dict[str, Any]) -> tuple[files.FileState
     encoded = (
         json.dumps(candidate, indent=2, ensure_ascii=False, allow_nan=False, sort_keys=True) + "\n"
     )
-    settings = Settings._from_json_text(encoded, config_dir=path.parent, config_path=path)
-    if settings.runtime:
-        Configuration.load(settings.runtime, require_worker=False)
+    try:
+        settings = Settings._from_json_text(encoded, config_dir=path.parent, config_path=path)
+        Rendering(**settings.rendering)
+        if settings.runtime:
+            Configuration.load(settings.runtime, require_worker=False)
+        ProviderService.validate_options(settings.provider_options)
+    except (TypeError, ValueError, DomainError) as exc:
+        raise _failure(
+            "The proposed configuration does not pass Studio startup validation."
+        ) from exc
     if not settings.data_directory.is_absolute() or (
         settings.frontend_directory is not None and not settings.frontend_directory.is_absolute()
     ):
@@ -673,6 +943,8 @@ def _git_summary() -> dict[str, Any]:
         "--ignore-submodules=all",
         "--untracked-files=normal",
     )
+    if status is None:
+        return {"status": "unavailable"}
     branches = _probe(
         *prefix, "for-each-ref", "--format=%(refname:short)", "--count=100", "refs/heads"
     )
@@ -721,7 +993,7 @@ def _configuration_metadata(settings: Settings) -> dict[str, Any]:
         if isinstance(name, str) and isinstance(server, dict)
     }
     executables = {
-        name: isinstance(path, str) and bool(shutil.which(path))
+        name: isinstance(path, str) and find_trusted_system_binary(path) is not None
         for name in ("blender", "ffmpeg", "ffprobe")
         for path in [settings.rendering.get(name, name)]
     }
@@ -777,9 +1049,17 @@ def _environment(services: Services) -> dict[str, Any]:
     def doctor_runner(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         return _run(*command)
 
+    def doctor_which(name: str) -> str | None:
+        path = find_trusted_system_binary(name)
+        return str(path) if path is not None else None
+
     doctor_view = {
         "checks": doctor_checks(
-            settings._config_path, runner=doctor_runner, probe=doctor_probe, check_github_auth=False
+            settings._config_path,
+            runner=doctor_runner,
+            probe=doctor_probe,
+            which=doctor_which,
+            check_github_auth=False,
         )
     }
     try:
@@ -790,13 +1070,15 @@ def _environment(services: Services) -> dict[str, Any]:
     gpu = _probe(
         "nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"
     )
+    gpu_available = gpu is not None and gpu.returncode == 0
     active = services.registry.active_id()
     return {
         "doctor": doctor_view,
         "configuration_status": _configuration_metadata(settings),
         "loopback_services": endpoints,
         "blender_mcp_reachable": blender,
-        "mixamo_available": bool(shutil.which("mixamo")),
+        "mixamo_available": find_trusted_system_binary("mixamo") is not None,
+        "gpu_probe_status": "available" if gpu_available else "unavailable",
         "gpu_name_total_free_mib": gpu.stdout.splitlines()[:16]
         if gpu and not gpu.returncode
         else [],
@@ -882,8 +1164,18 @@ def prepare(services: Services, scope: Scope, name: str, arguments: dict[str, An
         found = _unit_state(arguments["unit"], scope)
         unit, action = found["Id"], arguments["action"]
         targets = sorted(found["sources"])
-        evidence = {"definition": hashlib.sha256(canonical(found)).hexdigest()}
-        command_text = f"systemctl --user {action} -- {unit}"
+        evidence = {"definition": found["definition"], "state": found["ActiveState"]}
+        command_text = "\n".join(
+            [
+                f"systemctl --user {action} -- {unit}",
+                f"FragmentPath: {found['FragmentPath']}",
+                *(
+                    f"{directive}: {command}"
+                    for directive, commands in found["exec_commands"].items()
+                    for command in commands
+                ),
+            ]
+        )
 
         def manage() -> dict[str, Any]:
             result = _probe("systemctl", "--user", action, "--", unit)
@@ -898,7 +1190,7 @@ def prepare(services: Services, scope: Scope, name: str, arguments: dict[str, An
             if (
                 state["ActiveState"] != expected
                 or state["Id"] != unit
-                or state["sources"] != found["sources"]
+                or state["definition"] != found["definition"]
             ):
                 raise _failure(
                     "The requested service state was not observed.",
@@ -941,6 +1233,8 @@ def prepare(services: Services, scope: Scope, name: str, arguments: dict[str, An
         targets, evidence = [str(path)], prior.evidence() | {"expected_sha256": expected}
         evidence.update(unit_evidence)
         command_text = _file_diff(path, prior.data, content)
+        if unit_commands := unit_evidence.get("unit_commands"):
+            command_text = "\n\n".join(["\n".join(unit_commands), command_text])
 
         def write_file() -> dict[str, Any]:
             live_path = _real_source(arguments["path"], build_scope(services), write=True)
@@ -1072,6 +1366,10 @@ def prepare(services: Services, scope: Scope, name: str, arguments: dict[str, An
         execute = verify
     else:  # search_web uses the existing async transport in GripService.
         execute = dict
+    if any(credential_text(value) for value in (command_text, policy.summary, *targets)):
+        raise _failure(
+            "Credential-bearing operations are prohibited.", code="permission_denied", status=403
+        )
     return Prepared(
         PolicyResult(policy.disposition, command_text, targets, policy.summary), evidence, execute
     )

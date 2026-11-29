@@ -171,7 +171,9 @@ Grip can inspect an import source and verify a backup while Studio is running.
 Import and backup themselves require a stopped runtime and settled work. Use the
 offline commands in [Backup and restore](#backup-and-restore) for those operations.
 
-Grip can start, stop or restart a verified independent service only after approval.
+Grip can start, stop or restart a reviewed external user service, such as ComfyUI
+or LM Studio, only after approval. Review the unit fragment and exact start command
+on the card. An approved unit-file edit does not reload systemd or restart the service.
 It cannot stop or restart `proscenium.service` or change the protected unit or its
 dependencies. When a Proscenium restart is needed, let Grip finish and run
 `proscenium service restart` yourself.

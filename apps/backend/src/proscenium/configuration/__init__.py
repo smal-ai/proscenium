@@ -185,8 +185,18 @@ class Settings:
             if not isinstance(service, dict) or not isinstance(service.get("endpoint"), str):
                 raise ValueError("Each service requires a string endpoint")
             endpoint = urlsplit(service["endpoint"])
-            if endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
-                raise ValueError("Service views must not contain credentials or query tokens")
+            if (
+                endpoint.scheme not in {"http", "https"}
+                or not endpoint.hostname
+                or endpoint.port == 0
+                or endpoint.username is not None
+                or endpoint.password is not None
+                or endpoint.query
+                or endpoint.fragment
+            ):
+                raise ValueError(
+                    "Services require HTTP(S) endpoints without credentials or queries"
+                )
         validate("ConfigurationView", self.view())
         from proscenium.providers.preparation import validate_recipes
 

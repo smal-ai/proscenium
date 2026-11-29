@@ -146,13 +146,39 @@ non-secret context for research. Option A: verified read-only operations can run
 Every other permitted action needs the owner's recorded, exact, approve-once decision. Do not
 interpret conversation as approval. Never read or transmit credentials, auth stores, cookies or .env*
 files. Read private configuration only through grip_read_config. Use grip_inspect_environment
-for local Git metadata and loopback diagnostics. Use grip_write_file, not native or shell writes.
+first for diagnostics. Automatic read-only bash probes require explicit trusted system paths
+such as /usr/bin/systemctl. Use grip_write_file, not native or shell writes.
 Never write directly to a registered creative workspace; use the typed import and recovery tools. Never stop or restart proscenium.service. Finish cleanly and ask the owner to run
 `proscenium service restart`. Report observed outcomes and leave unknown effects unknown.
 """
 
 # Backward import compatibility. Root and specialist prompts deliberately differ.
 INSTRUCTIONS = LEAD_INSTRUCTIONS
+
+
+@dataclass(frozen=True)
+class GripClientConfig:
+    cli_path: Path
+    lead_model: str
+    max_continues: int
+    grip_model: str | None
+
+    @classmethod
+    def load(cls, settings: dict[str, Any]) -> GripClientConfig:
+        default = APP_ROOT / "node_modules/@github/copilot-linux-x64/copilot"
+        cli = Path(settings.get("cli_path", default)).expanduser()
+        if not cli.is_absolute() or cli.name != "copilot":
+            raise ValueError("cli_path must be the absolute direct native binary")
+        lead = settings.get("lead_model", "gpt-6.1-sol")
+        if not isinstance(lead, str) or not lead.strip():
+            raise ValueError("lead_model must name an explicit model")
+        continues = settings.get("max_continues", 5)
+        if not isinstance(continues, int) or continues < 5:
+            raise ValueError("Autopilot max_continues must be at least five")
+        grip = settings.get("grip_model")
+        if "grip_model" in settings and (not isinstance(grip, str) or not grip.strip()):
+            raise ValueError("grip_model must name a non-empty model")
+        return cls(cli, lead, continues, grip.strip() if grip is not None else None)
 
 
 @dataclass(frozen=True)
@@ -185,23 +211,12 @@ class Configuration:
         }
         if set(settings) - allowed:
             raise ValueError("Unknown private Copilot runtime setting")
-        default = (
-            Path(__file__).resolve().parents[5] / "node_modules/@github/copilot-linux-x64/copilot"
-        )
-        cli = Path(settings.get("cli_path", default)).expanduser()
-        if not cli.is_absolute() or cli.name != "copilot":
-            raise ValueError("cli_path must be the absolute direct native binary")
+        client = GripClientConfig.load(settings)
         worker = settings.get("worker_model", None if require_worker else "")
         if not isinstance(worker, str) or (
             not worker.strip() and (require_worker or "worker_model" in settings)
         ):
             raise ValueError("worker_model must explicitly select an available required model")
-        lead = settings.get("lead_model", "gpt-6.1-sol")
-        if not isinstance(lead, str) or not lead:
-            raise ValueError("lead_model must name an explicit model")
-        continues = settings.get("max_continues", 5)
-        if not isinstance(continues, int) or continues < 5:
-            raise ValueError("Autopilot max_continues must be at least five")
         directories = settings.get(
             "skill_directories", [str(Path(__file__).resolve().parents[5] / "agent/skills")]
         )
@@ -250,6 +265,28 @@ class Configuration:
         for name, server in mcps.items():
             if not isinstance(name, str) or not name.strip() or not isinstance(server, dict):
                 raise ValueError("MCP server names and configuration objects are required")
+            kind = server.get("type", "stdio")
+            if kind not in ("stdio", "local", "http", "sse"):
+                raise ValueError("Unknown MCP transport")
+            if kind in ("http", "sse"):
+                url = server.get("url")
+                if not isinstance(url, str):
+                    raise ValueError("Remote MCP requires an HTTP(S) URL")
+                address = urlsplit(url)
+                if (
+                    address.scheme not in {"http", "https"}
+                    or not address.hostname
+                    or address.username is not None
+                    or address.password is not None
+                    or address.port == 0
+                ):
+                    raise ValueError("Remote MCP requires an HTTP(S) URL without user info")
+            for key in ("args", "tools"):
+                if key in server and (
+                    not isinstance(server[key], list)
+                    or not all(isinstance(item, str) for item in server[key])
+                ):
+                    raise ValueError("MCP args and tools must be arrays of strings")
             if "headers" in server and (
                 not isinstance(server["headers"], dict)
                 or not all(
@@ -281,20 +318,17 @@ class Configuration:
             not isinstance(editor, str) or not editor.strip() or not Path(editor).is_absolute()
         ):
             raise ValueError("unity_editor must be a configured absolute executable path")
-        grip = settings.get("grip_model")
-        if "grip_model" in settings and (not isinstance(grip, str) or not grip.strip()):
-            raise ValueError("grip_model must name a non-empty model")
         return cls(
-            cli,
-            lead,
+            client.cli_path,
+            client.lead_model,
             worker,
             directories,
             mcps,
-            continues,
+            client.max_continues,
             tools,
             unity_worker,
             Path(editor) if editor is not None else None,
-            grip.strip() if grip is not None else None,
+            client.grip_model,
         )
 
 
@@ -339,7 +373,10 @@ def is_blendswap_mcp_configured(mcp_servers: dict[str, Any]) -> bool:
             return True
         if server.get("type") not in {"http", "sse"}:
             continue
-        host = urlsplit(server.get("url", "")).hostname or ""
+        try:
+            host = urlsplit(server.get("url", "")).hostname or ""
+        except ValueError:
+            continue
         if host == "blendswap.com" or host.endswith(".blendswap.com"):
             return True
     return False
@@ -381,12 +418,18 @@ def unity_agent(config: Configuration, *, model: str | None = None) -> dict[str,
 class Native:
     def __init__(self, services: Services, *, require_worker: bool = True):
         self.services = services
-        self.config = Configuration.load(services.settings.runtime, require_worker=require_worker)
+        self._require_worker = require_worker
         self.client: Any = None
         self._client_lock = asyncio.Lock()
         self.departed_process: dict[str, Any] | None = None
         self.non_continuing_session_id: str | None = None
         self.latest_cold_stop_snapshot: dict[str, Any] = {}
+
+    @property
+    def config(self) -> Configuration:
+        return Configuration.load(
+            self.services.settings.runtime, require_worker=self._require_worker
+        )
 
     def reconcile_process(self) -> None:
         record_path = self.services.settings.data_directory / "copilot-runtime/process.json"
@@ -430,7 +473,7 @@ class Native:
                 await self._start_client()
 
     async def _start_client(self) -> None:
-        config = self.config
+        config = GripClientConfig.load(self.services.settings.runtime)
         if version("github-copilot-sdk") != "1.0.34":
             raise DomainError("capability_unavailable", 501)
         with config.cli_path.open("rb") as binary:
@@ -466,6 +509,7 @@ class Native:
             COPILOT_DISABLE_LOGIN_SHELL_ENV="1",
             COPILOT_PLUGIN_DIR_ONLY="true",
             COPILOT_CACHE_HOME=str(runtime / "cache"),
+            SYSTEMD_PAGER="",
         )
         if self.client is None:
             self.reconcile_process()
@@ -503,7 +547,7 @@ class Native:
     async def open_grip_session(
         self, *, model_id: str, session_id: str | None, tools: list[Any], callbacks: dict[str, Any]
     ) -> Any:
-        from proscenium.grip.policy import MUTATION_TOOLS, NATIVE_TOOLS, READ_TOOLS
+        from proscenium.grip.policy import MUTATION_TOOLS, NATIVE_TOOLS, READ_TOOLS, USER_INPUT_TOOL
 
         names = [tool.name for tool in tools]
         if any(name not in READ_TOOLS | MUTATION_TOOLS for name in names):
@@ -511,6 +555,7 @@ class Native:
                 "scope_denied", 403, "Grip cannot register tools outside its allowlist."
             )
         try:
+            config = GripClientConfig.load(self.services.settings.runtime)
             await self._ensure_client()
         except Exception as exc:
             # No session RPC or request has been sent yet.
@@ -532,7 +577,7 @@ class Native:
             enable_session_store=False,
             sandbox_config=SandboxConfig(enabled=False),
             infinite_sessions={"enabled": True},
-            autopilot={"continuation_enabled": True, "max_continues": self.config.max_continues},
+            autopilot={"continuation_enabled": True, "max_continues": config.max_continues},
             large_output={"enabled": True, "output_directory": str(output)},
             enable_skills=False,
             mcp_servers={},
@@ -540,9 +585,10 @@ class Native:
             enable_config_discovery=False,
             skip_custom_instructions=True,
             streaming=True,
+            ask_user_variant="legacy",
             system_message={"mode": "append", "content": GRIP_INSTRUCTIONS},
             tools=tools,
-            available_tools=[*NATIVE_TOOLS, *names],
+            available_tools=[*NATIVE_TOOLS, USER_INPUT_TOOL, *names],
             **callbacks,
         )
         if session_id:

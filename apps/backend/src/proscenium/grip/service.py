@@ -40,12 +40,15 @@ from . import files, tools
 from .policy import (
     MUTATION_TOOLS,
     NATIVE_TOOLS,
+    USER_INPUT_TOOL,
     PolicyResult,
     PolicyViolation,
     Scope,
     classify,
     credential_text,
     deny,
+    sanitise_text,
+    stream_sensitive_line,
 )
 from .store import HOST, NATIVE, SIGNAL, GripStore
 
@@ -98,6 +101,54 @@ def _receipt(body: dict[str, Any], identity: str, state: str, revision: int) -> 
 
 
 @dataclass
+class AssistantText:
+    raw: str = ""
+    emitted: int = 0
+    scanned: int = 0
+    held: bool = False  # Once a secret can span lines, sanitise the entire suffix at completion.
+    truncated: bool = False
+
+    def append(self, text: str) -> str:
+        if self.truncated or len(self.raw) + len(text) > 1024 * 1024:
+            self.truncated = True
+            return ""
+        self.raw += text
+        if self.held:
+            return ""
+        # Use the same header classifier as the final redactor. YAML tags and
+        # anchors, pending JSON values, PEM and Bearer can all cross lines.
+        frontier = max(0, len(self.raw) - 160)
+        cut = self.raw.rfind("\n", self.scanned, frontier) + 1
+        self.scanned = frontier
+        if cut <= self.emitted:
+            return ""
+        start = self.emitted
+        for line in self.raw[start:cut].split("\n")[:-1]:
+            if stream_sensitive_line(line):
+                self.held = True
+                break
+            self.emitted += len(line) + 1
+        return sanitise_text(self.raw[start : self.emitted])
+
+    def finish(self, text: str | None) -> tuple[str, str]:
+        if self.truncated or (text is not None and len(text) > 1024 * 1024):
+            message = "[response exceeded Grip output limit]"
+            return message, self.raw[: self.emitted] + message
+        if text is not None and not text.startswith(self.raw) and stream_sensitive_line(self.raw):
+            # A divergent completion may be only a continuation, without its
+            # credential opener. Prefer the accumulated, attributable version.
+            text = None
+        final = self.raw if text is None else text
+        prefix = self.raw[: self.emitted]
+        if final.startswith(prefix):
+            suffix = sanitise_text(final[self.emitted :])
+            return suffix, prefix + suffix
+        # A divergent but non-sensitive completion can replace previous text,
+        # but cannot safely be appended to it as a delta.
+        return "", sanitise_text(final)
+
+
+@dataclass
 class Turn:
     work_id: str
     request_id: str
@@ -117,6 +168,9 @@ class Turn:
     tool_events: dict[str, tuple[str, Any]] = field(default_factory=dict)
     host_handlers: set[asyncio.Task[Any]] = field(default_factory=set)
     decisions: dict[str, asyncio.Future[dict[str, Any] | None]] = field(default_factory=dict)
+    assistant_text: dict[str, AssistantText] = field(default_factory=dict)
+    assistant_events: set[str] = field(default_factory=set)
+    assistant_completed: set[str] = field(default_factory=set)
 
 
 class GripService:
@@ -496,7 +550,7 @@ class GripService:
         if creative is None:
             raise DomainError("capability_unavailable", 503)
         if creative.native is None:
-            creative.native = Native(self.services, require_worker=False)
+            creative.native = Native(self.services)
         return creative.native
 
     async def _run(self, turn: Turn) -> None:
@@ -591,6 +645,12 @@ class GripService:
             log.warning("Grip turn %s could not settle (%s)", turn.work_id, type(exc).__name__)
         finally:
             turn.current_turn_active = None
+            with self.store.transaction() as tx:
+                work = tx.require("work", turn.work_id)
+                for message_id, text in turn.assistant_text.items():
+                    suffix, completed = text.finish(None)
+                    self._assistant_event(tx, work, message_id, suffix, completed=completed)
+                turn.assistant_text.clear()
             turn.settled.set()
             self._cancel_waits(turn)
             if turn.host_handlers:
@@ -711,7 +771,7 @@ class GripService:
                 or not isinstance(sid, str)
                 or not isinstance(data.get("toolArgs"), dict)
                 or data.get("agentId")
-                or name not in NATIVE_TOOLS.keys() | tools.SCHEMAS.keys()
+                or name not in NATIVE_TOOLS.keys() | tools.SCHEMAS.keys() | {USER_INPUT_TOOL}
                 or data.get("workingDirectory") != str(APP_ROOT)
             ):
                 return {
@@ -731,6 +791,8 @@ class GripService:
                 tx.put("pre_tool", identity, record)
             turn.pre_tool_arguments[native_id] = args
             turn.tool_events[native_id] = (name, None)
+            if name == USER_INPUT_TOOL:
+                return {"permissionDecision": "allow"}
             return {"permissionDecision": "ask"} if name in NATIVE_TOOLS else {}
 
         def post_tool(data: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -746,6 +808,30 @@ class GripService:
             on_user_input_request=user_input,
             hooks={"on_pre_tool_use": pre_tool, "on_post_tool_use": post_tool},
         )
+
+    def _assistant_event(
+        self,
+        tx: Transaction,
+        work: dict[str, Any],
+        message_id: str,
+        suffix: str,
+        *,
+        completed: str | None = None,
+        native_id: str | None = None,
+    ) -> None:
+        for kind, text, event_id in (
+            ("assistant.delta", suffix or None, native_id if completed is None else None),
+            ("assistant.completed", completed, native_id),
+        ):
+            if text is not None:
+                self.store.emit(
+                    tx,
+                    kind,
+                    dict(message_id=message_id, text=text, native_agent_id=None),
+                    actor=NATIVE,
+                    work=work,
+                    native_event_id=event_id,
+                )
 
     def _event(self, turn: Turn, event: dict[str, Any]) -> None:
         if (
@@ -795,20 +881,26 @@ class GripService:
             work = tx.require("work", turn.work_id)
             if kind in {"assistant.message_delta", "assistant.message"}:
                 delta = kind.endswith("_delta")
-                text = data.get("deltaContent" if delta else "content", "")
-                payload = dict(
-                    message_id=data.get("messageId") or native_id,
-                    text=tools.safe_value(text),
-                    native_agent_id=None,
-                )
-                self.store.emit(
-                    tx,
-                    "assistant.delta" if delta else "assistant.completed",
-                    payload,
-                    actor=NATIVE,
-                    work=work,
-                    native_event_id=native_id,
-                )
+                text = data.get("deltaContent" if delta else "content")
+                message_id = data.get("messageId")
+                if not isinstance(message_id, str) or message_id in turn.assistant_completed:
+                    return
+                if isinstance(native_id, str):
+                    if native_id in turn.assistant_events:
+                        return
+                    turn.assistant_events.add(native_id)
+                stream = turn.assistant_text.setdefault(message_id, AssistantText())
+                if delta and isinstance(text, str):
+                    self._assistant_event(
+                        tx, work, message_id, stream.append(text), native_id=native_id
+                    )
+                elif not delta:
+                    suffix, completed = stream.finish(text if isinstance(text, str) else None)
+                    self._assistant_event(
+                        tx, work, message_id, suffix, completed=completed, native_id=native_id
+                    )
+                    turn.assistant_completed.add(message_id)
+                    del turn.assistant_text[message_id]
             if kind in {"tool.execution_start", "tool.execution_complete"}:
                 call_id = data.get("toolCallId")
                 if not isinstance(call_id, str) or not call_id:
@@ -830,7 +922,7 @@ class GripService:
                 if start and isinstance(data.get("toolName"), str):
                     turn.tool_events.setdefault(call_id, (data["toolName"], data.get("arguments")))
                 name = turn.tool_events.get(call_id, ("Grip tool", None))[0]
-                if name not in NATIVE_TOOLS.keys() | tools.SCHEMAS.keys():
+                if name not in NATIVE_TOOLS.keys() | tools.SCHEMAS.keys() | {USER_INPUT_TOOL}:
                     name = "Grip tool"
                 payload = dict(
                     invocation_id=self._invocation(turn, call_id),
@@ -924,6 +1016,11 @@ class GripService:
         policy: PolicyResult,
         warning: str | None,
     ) -> bool:
+        if any(
+            credential_text(value)
+            for value in (policy.command_text, policy.summary, *policy.target_paths)
+        ):
+            raise DomainError("permission_denied", 403)
         answer = await self._decision(
             turn,
             kind="permission",
@@ -1108,6 +1205,14 @@ class GripService:
         name, arguments = recorded
         if data.get("toolName", name) != name or invocation.get("program_tool_call_id"):
             return False, "Grip cannot verify a matching pre-tool invocation."
+        if name == USER_INPUT_TOOL:
+            # The input callback owns the only owner decision for this call.
+            return (
+                kind in {"custom-tool", "user-input", USER_INPUT_TOOL}
+                and not data.get("managedApprovalRequired")
+                and data.get("args", arguments) == arguments,
+                "Owner input is handled separately.",
+            )
         if kind == "custom-tool":
             if (
                 name in tools.SCHEMAS
@@ -1226,7 +1331,10 @@ class GripService:
                     if not self._current(turn, sid):
                         raise DomainError("stale_decision", 409)
                     if policy.disposition == "ask" and approved != digest:
-                        if approved is not None and name == "grip_write_file":
+                        if approved is not None and name in {
+                            "grip_write_file",
+                            "grip_manage_service",
+                        }:
                             raise DomainError("revision_conflict", 409)
                         if not await self._approve(turn, name, call_id, digest, policy, warning):
                             return ToolResult(
@@ -1271,7 +1379,7 @@ class GripService:
                     except DomainError as exc:
                         if exc.code != "preconditions_changed":
                             raise
-                        if name == "grip_write_file":
+                        if name in {"grip_write_file", "grip_manage_service"}:
                             raise DomainError("revision_conflict", 409) from exc
                         approved = None
                         continue

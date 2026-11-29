@@ -39,10 +39,32 @@ NATIVE_TOOLS = {
     "bash": "shell",
     "web_fetch": "url",
 }
+USER_INPUT_TOOL = "ask_user"
 SELF_RESTART = "Finish cleanly and ask the owner to run `proscenium service restart`."
 _CREDENTIAL = re.compile(
-    r"(?i)\b(?:github_token|gh_token|blendswap_key|proscenium_\w*_token|gh[pousr]_[a-z0-9]{12,}|github_pat_[a-z0-9_]{12,}|(?:set[-_])?cookie(?:s)?|authorization|password|api[-_]key|access[-_]token|secret[-_]key)\b|\bbearer\s+\S+"
+    r"(?i)\b(?:github_token|gh_token|blendswap_key|proscenium_\w*_token|(?:set[-_])?cookie(?:s)?|authorization|password|api[-_]key|access[-_]token|secret[-_]key)\b"
 )
+_TOKEN_VALUE = re.compile(r"(?i)(?:gh[pousr]_|github_pat_|ya29\.|1//)[a-z0-9_-]*")
+_SECRET_KEY = r"(?:refresh[-_]?token|access[-_]?token|id[-_]?token|auth[-_]?token|client[-_]?secret|private[-_]?key|secret[-_]?key|api[-_]?key|github[-_]?token|gh[-_]?token|blendswap[-_]?key|password|passwd|token|cookie|authorization|secret)"
+_FIELD_NAME = rf"(?:[\w-]+[-_])?{_SECRET_KEY}"
+_SECRET_NAME = re.compile(rf"(?i){_FIELD_NAME}")
+_SECRET_FIELD = re.compile(rf"(?i)(?<![\w-]){_FIELD_NAME}(?:\\?[\"'])?\s*[:=]\s*")
+_SECRET_FLAG = re.compile(rf"(?i)(?<![\w-])--{_FIELD_NAME}(?![\w-])")
+_JSON_SECRET_KEY = rf'"{_FIELD_NAME}"[ \t]*:'
+_JSON_SECRET_HEADER = re.compile(rf"(?i){_JSON_SECRET_KEY}[ \t\r\n]*$")
+_JSON_MULTILINE_SECRET = re.compile(
+    rf"(?i){_JSON_SECRET_KEY}[ \t]*\r?\n[ \t\r\n]*"
+    r'(?:"(?:[^"\\\r\n]|\\[^\r\n])*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)'
+    r"(?=[ \t\r\n,}\]]|$)"
+)
+_SECRET_BLOCK = re.compile(
+    rf"(?i)^\ufeff?(?P<indent>[ \t]*)(?:-[ \t]+)?[\"']?{_FIELD_NAME}[\"']?[ \t]*[:=]"
+    r"(?:[ \t]*(?:[!&][^\s#]+[ \t]+)*[|>](?:[1-9][+-]?|[+-][1-9]?)?)?"
+    r"[ \t]*(?:#.*)?\r?$"
+)
+_PEM = re.compile(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_BEARER = re.compile(r"(?i)\bbearer\s+\S+")
+_STREAM_BOUNDARY = re.compile(rf"(?i)\bbearer\b|-----BEGIN|\b{_FIELD_NAME}\b|%")
 _PROTECTED = {
     ".envrc",
     ".direnv",
@@ -85,6 +107,30 @@ _PROTECTED = {
     "hosts.yaml",
     "cookies.sqlite",
     "login data",
+    "gcloud",
+    ".gcloud",
+    "gh",
+    "credentials.db",
+    "access_tokens.db",
+    "adc.json",
+    "legacy_credentials",
+    "secrets.json",
+    "secret.json",
+    "token.json",
+    "token",
+    "stored_tokens",
+    ".huggingface",
+    "secret",
+    "secrets",
+    "apikey",
+    "api_key",
+    "oauth",
+    ".password-store",
+    "chromium",
+    "google-chrome",
+    "bravesoftware",
+    "microsoft-edge",
+    ".mozilla",
 }
 _SERVICE_MUTATIONS = {
     "start",
@@ -173,6 +219,7 @@ def _check_systemd_fence(path: Path) -> None:
         "systemd" in parts
         and any(
             part in _SHARED_SYSTEMD
+            or part.startswith("user.conf")
             or re.fullmatch(_UNIT_TYPE + r"\.d", part)
             or part.endswith((".wants", ".requires", ".upholds"))
             for part in parts[parts.index("systemd") + 1 :]
@@ -203,6 +250,22 @@ def systemd_write_target(path: Path) -> str | None:
     raise PolicyViolation("Only a specific external user unit or its named drop-in can be edited.")
 
 
+def _systemd_system_roots() -> tuple[Path, ...]:
+    return (
+        _SYSTEMD_SYSTEM_ROOT.parent / "environment.d",
+        *(
+            _SYSTEMD_SYSTEM_ROOT / name
+            for name in (
+                "user",
+                "user.conf",
+                _USER_MANAGER_DROPINS,
+                "user-generators",
+                "user-environment-generators",
+            )
+        ),
+    )
+
+
 def systemd_configuration_aliases(target: Path) -> tuple[Path, ...]:
     """Find logical configuration paths that resolve to the write target."""
     home = Path.home()
@@ -215,10 +278,8 @@ def systemd_configuration_aliases(target: Path) -> tuple[Path, ...]:
     roots = {
         base / "systemd" / name for base in config | data for name in {"user", *_SHARED_SYSTEMD}
     } | {base / "environment.d" for base in config}
-    # This optional system-wide directory also configures the user manager.
-    system_dropins = _SYSTEMD_SYSTEM_ROOT / _USER_MANAGER_DROPINS
-    if os.access(system_dropins, os.R_OK | os.X_OK):
-        roots.add(system_dropins)
+    system_roots = _systemd_system_roots()
+    roots.update(root for root in system_roots if root.is_symlink() or root.exists())
     stack: list[tuple[Path, frozenset[Path]]] = [(root, frozenset()) for root in sorted(roots)]
     matches = set()
     scanned = 0
@@ -234,6 +295,12 @@ def systemd_configuration_aliases(target: Path) -> tuple[Path, ...]:
             except FileNotFoundError:
                 continue  # A dangling file link was checked by resolve() above.
             if not stat.S_ISDIR(info.st_mode):
+                continue
+            if (
+                source in system_roots
+                and not source.is_symlink()
+                and not os.access(source, os.R_OK)
+            ):
                 continue
             if target.is_relative_to(resolved) and target != resolved:
                 # A directory link can also reference a not-yet-created drop-in.
@@ -261,9 +328,69 @@ def systemd_configuration_aliases(target: Path) -> tuple[Path, ...]:
 
 
 def credential_text(text: str) -> bool:
+    decoded = unquote(text)
     return bool(
-        _CREDENTIAL.search(unquote(text))
-        or re.search(r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----", text)
+        _CREDENTIAL.search(decoded)
+        or _TOKEN_VALUE.search(decoded)
+        or _SECRET_FIELD.search(decoded)
+        or _SECRET_FLAG.search(decoded)
+        or _BEARER.search(decoded)
+        or _PEM.search(decoded)
+    )
+
+
+def credential_key(key: str) -> bool:
+    return bool(_SECRET_NAME.fullmatch(key) or credential_text(key))
+
+
+def _redact_secret_blocks(text: str) -> str:
+    result: list[str] = []
+    indent: int | None = None
+    for line in text.split("\n"):
+        if indent is not None:
+            if not line.strip() or len(line) - len(line.lstrip(" \t")) > indent:
+                continue
+            indent = None
+        # A quoted key with a pending JSON value is not indentation-delimited.
+        # Leave unmatched JSON to the subsequent fail-closed multiline pass.
+        if (block := _SECRET_BLOCK.fullmatch(line)) and not _JSON_SECRET_HEADER.search(line):
+            indent = len(block["indent"])
+            result.append("[redacted]")
+        else:
+            result.append(line)
+    return "\n".join(result)
+
+
+def sanitise_text(text: str) -> str:
+    # Encoded credentials, multi-line fields and unfinished PEM blocks must not
+    # leave their continuation lines in the output.
+    decoded = unquote(text)
+    if _PEM.search(decoded) or (decoded != text and credential_text(decoded)):
+        return "[redacted]"
+    # JSON values can be on the next line without any additional indentation.
+    # Consume them before treating indent-delimited YAML fields.
+    text = _redact_secret_blocks(_JSON_MULTILINE_SECRET.sub("[redacted]", text))
+    if any(
+        text[match.end() : match.end() + 1] in ("{", "[") for match in _SECRET_FIELD.finditer(text)
+    ):
+        return "[redacted]"
+    for pattern in (_SECRET_FIELD, _BEARER):
+        if any("\n" in match[0] or "\r" in match[0] for match in pattern.finditer(text)):
+            return "[redacted]"
+    return "".join(
+        "[redacted]" + ("\n" if line.endswith("\n") else "") if credential_text(line) else line
+        for line in re.findall(r"[^\n]*\n|[^\n]+$", text)
+    )
+
+
+def stream_sensitive_line(line: str) -> bool:
+    # Stop releasing the prefix before any line that could open a multi-line
+    # field, encoded credential, Bearer value or private-key block.
+    return bool(
+        _SECRET_BLOCK.fullmatch(line.removesuffix("\n"))
+        or _JSON_SECRET_HEADER.search(line)
+        or credential_text(line)
+        or _STREAM_BOUNDARY.search(line)
     )
 
 
@@ -273,12 +400,19 @@ def _secret_path(path: Path) -> bool:
         if (
             name.startswith((".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
             or name in _PROTECTED
+            or re.fullmatch(r"(?:.*credentials.*|.*service.*account.*)\.json", name)
             or name.endswith((".pem", ".key", ".p12", ".pfx", ".sqlite3-wal", ".sqlite3-shm"))
         ):
             return True
     parts = {p.lower() for p in path.parts}
-    return ("mixamo" in parts and ".config" in parts) or (
-        "copilot" in parts and bool(parts & {"auth", "token", "tokens", "cache", "session-state"})
+    return (
+        (".config" in parts and bool(parts & {"gh", "hub", "mixamo"}))
+        or ("huggingface" in parts and bool(parts & {".cache", "token", "stored_tokens"}))
+        or ("opencode" in parts and bool(parts & {"auth", "token", "tokens"}))
+        or (
+            "copilot" in parts
+            and bool(parts & {"auth", "token", "tokens", "cache", "session-state"})
+        )
     )
 
 
@@ -289,7 +423,14 @@ class Scope:
     config_path: Path
     project_roots: tuple[Path, ...] = ()
 
-    def path(self, raw: str, *, write: bool = False, private_config: bool = False) -> Path:
+    def path(
+        self,
+        raw: str,
+        *,
+        write: bool = False,
+        private_config: bool = False,
+        allow_system_hardlinks: bool = False,
+    ) -> Path:
         if (
             not raw
             or any(c in raw for c in ("\x00", "\n", "\r"))
@@ -314,8 +455,15 @@ class Scope:
                 or path.is_relative_to(self.data_directory / "grip")
             ):
                 raise PolicyViolation("Credential and private runtime paths are prohibited.")
-        if resolved.is_file() and resolved.stat().st_nlink != 1:
-            raise PolicyViolation("Hard-linked files cannot be safely attributed.")
+        if resolved.is_file():
+            info = resolved.stat()
+            if info.st_nlink != 1 and not (
+                allow_system_hardlinks
+                and resolved.is_relative_to(Path("/usr"))
+                and info.st_uid == 0
+                and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            ):
+                raise PolicyViolation("Hard-linked files cannot be safely attributed.")
         if write:
             if any(
                 _overlaps(candidate, root)
@@ -413,7 +561,7 @@ def _flags(
     return True
 
 
-def _read_probe(exe: str, args: list[str]) -> bool:
+def _read_probe_arguments(exe: str, args: list[str]) -> bool:
     unit = _UNIT.pattern
     if exe == "systemctl":
         if len(args) < 2 or args[0] != "--user" or args[1] not in _SERVICE_READ:
@@ -484,6 +632,68 @@ def _read_probe(exe: str, args: list[str]) -> bool:
     return False
 
 
+SYSTEM_BIN_DIRS = tuple(Path(p) for p in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"))
+_SYSTEM_BIN_PARENTS = {Path("/"), Path("/usr"), *SYSTEM_BIN_DIRS}
+
+
+def _read_probe(exe: str, args: list[str]) -> bool:
+    path = Path(exe)
+    return _read_probe_arguments(path.name, args) and trusted_system_binary(path) is not None
+
+
+def trusted_system_binary(path: Path) -> Path | None:
+    if path.parent not in SYSTEM_BIN_DIRS:
+        return None
+    try:
+        for _ in range(16):
+            for component in (*reversed(path.parents), path):
+                info = component.lstat()
+                if info.st_uid != 0:
+                    return None
+                if stat.S_ISLNK(info.st_mode):
+                    link = component.parent / component.readlink()
+                    if ".." in link.parts:
+                        return None
+                    if component == path:
+                        if link.parent not in SYSTEM_BIN_DIRS:
+                            return None
+                    elif link not in _SYSTEM_BIN_PARENTS:
+                        return None
+                    path = link / path.relative_to(component) if component != path else link
+                    break
+                if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or (
+                    os.geteuid() != 0 and os.access(component, os.W_OK, effective_ids=True)
+                ):
+                    return None
+            else:
+                if (
+                    path.parent in SYSTEM_BIN_DIRS
+                    and stat.S_ISREG(info.st_mode)
+                    and os.access(path, os.X_OK)
+                ):
+                    return path
+                return None
+    except OSError:
+        return None
+    return None
+
+
+def find_trusted_system_binary(name: str) -> Path | None:
+    path = Path(name)
+    if path.is_absolute():
+        return trusted_system_binary(path)
+    if not name or path.name != name or name in {".", ".."}:
+        return None
+    return next(
+        (
+            verified
+            for directory in SYSTEM_BIN_DIRS
+            if (verified := trusted_system_binary(directory / name))
+        ),
+        None,
+    )
+
+
 def _shell(command: str, scope: Scope) -> PolicyResult:
     if re.search(r"(?i)\b(?:proscenium|uvicorn)\b", command) and re.search(
         r"(?i)\b(?:stop|restart|reload|disable|mask|uninstall|kill|pkill|killall)\b", command
@@ -505,11 +715,13 @@ def _shell(command: str, scope: Scope) -> PolicyResult:
         if any(not seg for seg in segments):
             return deny("Malformed shell command.")
         commands = []
+        targets = set()
         automatic = len(segments) == 1 and not _SHELL_META.search(command)
         for exe, *args in segments:
-            if exe in {"kill", "pkill", "killall", "systemd-run"}:
+            basename = Path(exe).name
+            if basename in {"kill", "pkill", "killall", "systemd-run"}:
                 return deny(SELF_RESTART)
-            if exe in {"git", "curl"}:
+            if basename in {"git", "curl"}:
                 return deny(
                     "Use grip_inspect_environment for host-owned Git and loopback diagnostics."
                 )
@@ -523,7 +735,15 @@ def _shell(command: str, scope: Scope) -> PolicyResult:
                     "Shell redirections and compound commands are prohibited. Use typed Grip tools."
                 )
             if not _read_probe(exe, args):
-                if exe == "proscenium" and args in (["status"], ["doctor"], ["service", "status"]):
+                if _read_probe_arguments(basename, args):
+                    if "/" in exe:
+                        targets.add(str(scope.path(exe)))
+                    automatic = False
+                elif exe == "proscenium" and args in (
+                    ["status"],
+                    ["doctor"],
+                    ["service", "status"],
+                ):
                     automatic = False
                 elif (
                     exe == "echo"
@@ -550,7 +770,7 @@ def _shell(command: str, scope: Scope) -> PolicyResult:
         return PolicyResult(
             "allow" if automatic else "ask",
             command,
-            [],
+            sorted(targets),
             "Run " + " | ".join(commands) + " from the Proscenium checkout",
         )
     except PolicyViolation as exc:
