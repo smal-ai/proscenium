@@ -147,7 +147,8 @@ Every other permitted action needs the owner's recorded, exact, approve-once dec
 interpret conversation as approval. Never read or transmit credentials, auth stores, cookies or .env*
 files. Read private configuration only through grip_read_config. Use grip_inspect_environment
 first for diagnostics. Automatic read-only bash probes require explicit trusted system paths
-such as /usr/bin/systemctl. Use grip_write_file, not native or shell writes.
+such as /usr/bin/systemctl. All other permitted bash commands require approval. Prefer
+grip_write_file and grip_update_config for file and configuration changes.
 Never write directly to a registered creative workspace; use the typed import and recovery tools. Never stop or restart proscenium.service. Finish cleanly and ask the owner to run
 `proscenium service restart`. Report observed outcomes and leave unknown effects unknown.
 """
@@ -547,7 +548,13 @@ class Native:
     async def open_grip_session(
         self, *, model_id: str, session_id: str | None, tools: list[Any], callbacks: dict[str, Any]
     ) -> Any:
-        from proscenium.grip.policy import MUTATION_TOOLS, NATIVE_TOOLS, READ_TOOLS, USER_INPUT_TOOL
+        from proscenium.grip.policy import (
+            MUTATION_TOOLS,
+            NATIVE_TOOLS,
+            READ_TOOLS,
+            TASK_COMPLETE_TOOL,
+            USER_INPUT_TOOL,
+        )
 
         names = [tool.name for tool in tools]
         if any(name not in READ_TOOLS | MUTATION_TOOLS for name in names):
@@ -588,7 +595,7 @@ class Native:
             ask_user_variant="legacy",
             system_message={"mode": "append", "content": GRIP_INSTRUCTIONS},
             tools=tools,
-            available_tools=[*NATIVE_TOOLS, USER_INPUT_TOOL, *names],
+            available_tools=[*NATIVE_TOOLS, USER_INPUT_TOOL, TASK_COMPLETE_TOOL, *names],
             **callbacks,
         )
         if session_id:

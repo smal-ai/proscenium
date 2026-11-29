@@ -7,12 +7,13 @@ import os
 import re
 import shlex
 import stat
-from collections.abc import Set
+from collections.abc import Iterator, Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
+from proscenium.configuration import default_config_path
 from proscenium.contracts import canonical
 
 READ_TOOLS = frozenset(
@@ -40,6 +41,7 @@ NATIVE_TOOLS = {
     "web_fetch": "url",
 }
 USER_INPUT_TOOL = "ask_user"
+TASK_COMPLETE_TOOL = "task_complete"
 SELF_RESTART = "Finish cleanly and ask the owner to run `proscenium service restart`."
 _CREDENTIAL = re.compile(
     r"(?i)\b(?:github_token|gh_token|blendswap_key|proscenium_\w*_token|(?:set[-_])?cookie(?:s)?|authorization|password|api[-_]key|access[-_]token|secret[-_]key)\b"
@@ -157,7 +159,79 @@ _SERVICE_READ = {
     "show",
 }
 _UNIT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,127}")
-_SHELL_META = re.compile(r"[;&|<>\n\r]")
+_SHELL_META = re.compile(r"[;&|<>\r\n`$*?\[\]{}\\#()]")
+_SHELL_TOKEN = re.compile(
+    r"""(?P<space>[ \t\r]+)|(?P<comment>\#[^\n]*)|"""
+    r"""(?P<operator>&>>|&>|<<<|<<-|<<|>>|<>|>\||>&|<&|&&|\|\||\|&|[;&|<>()\n])|"""
+    r"""(?P<word>(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s'"\\;&|<>()])+)"""
+)
+_SHELL_REDIRECT = {">", ">>", ">|", "&>", "&>>", "<", "<>", ">&", "<&", "<<", "<<-", "<<<"}
+_SHELL_PROCESS_CONTROL = {"kill", "pkill", "killall", "systemd-run"}
+_SHELL_READERS = {
+    "cat",
+    "cut",
+    "diff",
+    "du",
+    "echo",
+    "file",
+    "grep",
+    "head",
+    "ls",
+    "printf",
+    "pwd",
+    "rg",
+    "sort",
+    "stat",
+    "tail",
+    "wc",
+}
+_SHELL_CHECKOUT_WRITERS = {"git", "make", "npm", "uv"}
+_SHELL_OUTPUT_OPTIONS = {
+    "--output",
+    "--output-file",
+    "--output-document",
+    "--dump-header",
+    "--cookie-jar",
+    "--write-out",
+    "--output-dir",
+    "--trace",
+    "--trace-ascii",
+    "--stderr",
+    "--etag-save",
+}
+_CURL_CREDENTIAL_OPTIONS = {
+    "--user",
+    "--proxy-user",
+    "--oauth2-bearer",
+    "--netrc-file",
+    "--netrc",
+    "--netrc-optional",
+    "--key",
+    "--pass",
+    "--proxy-pass",
+    "--proxy-key",
+    "--cert",
+    "--proxy-cert",
+    "--cookie",
+}
+_CURL_OUTPUT_SHORT = {"o", "c", "D", "w"}
+_CURL_CREDENTIAL_SHORT = {"u", "U", "E", "n", "b"}
+# Other curl short options that consume a value, including in a cluster.
+_CURL_VALUE_SHORT = set("AKCdeFhHmPQrtTxyYXz")
+_SHELL_PATH_WRITERS = {
+    "cp",
+    "dd",
+    "install",
+    "ln",
+    "mkdir",
+    "mv",
+    "rm",
+    "rmdir",
+    "tee",
+    "touch",
+    "truncate",
+    "unlink",
+}
 
 
 @dataclass(frozen=True)
@@ -428,6 +502,7 @@ class Scope:
         raw: str,
         *,
         write: bool = False,
+        require_file: bool = True,
         private_config: bool = False,
         allow_system_hardlinks: bool = False,
     ) -> Path:
@@ -474,7 +549,8 @@ class Scope:
                     "Direct writes to registered workspaces are prohibited. Use the typed project tools."
                 )
             if any(
-                _overlaps(resolved, path)
+                _overlaps(candidate, path)
+                for candidate in (lexical, resolved)
                 for path in (self.config_path.resolve(), self.data_directory)
             ):
                 raise PolicyViolation(
@@ -486,7 +562,9 @@ class Scope:
                 # Preserve protected intermediate aliases even if a later `..`
                 # escapes the resolved directory.
                 _check_systemd_fence(parent.resolve())
-            if resolved.is_dir() or (resolved.exists() and not resolved.is_file()):
+            if require_file and (
+                resolved.is_dir() or (resolved.exists() and not resolved.is_file())
+            ):
                 raise PolicyViolation("Grip writes need an ordinary file target.")
             if any(
                 resolved.is_relative_to(Path(p))
@@ -694,84 +772,289 @@ def find_trusted_system_binary(name: str) -> Path | None:
     )
 
 
-def _shell(command: str, scope: Scope) -> PolicyResult:
-    if re.search(r"(?i)\b(?:proscenium|uvicorn)\b", command) and re.search(
-        r"(?i)\b(?:stop|restart|reload|disable|mask|uninstall|kill|pkill|killall)\b", command
-    ):
-        return deny(SELF_RESTART)
-    if len(command) > 16000 or "\x00" in command or re.search(r"[`$*?\[\]{}\\\n\r#()]", command):
-        return deny("Shell expansions, substitutions and obfuscated commands are prohibited.")
-    if "|" in command and any(quote in command for quote in ("'", '"')):
-        return deny("Quoted pipelines are not safely reviewable.")
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
-        lexer.whitespace_split = True
-        segments: list[list[str]] = [[]]
-        for token in lexer:
-            if token == "|":
-                segments.append([])
-            else:
-                segments[-1].append(token)
-        if any(not seg for seg in segments):
-            return deny("Malformed shell command.")
-        commands = []
-        targets = set()
-        automatic = len(segments) == 1 and not _SHELL_META.search(command)
-        for exe, *args in segments:
-            basename = Path(exe).name
-            if basename in {"kill", "pkill", "killall", "systemd-run"}:
-                return deny(SELF_RESTART)
-            if basename in {"git", "curl"}:
-                return deny(
-                    "Use grip_inspect_environment for host-owned Git and loopback diagnostics."
+def _shell_segments(command: str) -> list[tuple[list[str], list[tuple[str, str]]]]:
+    # Keep quoted punctuation as data, not operators. This is a lexical pass,
+    # not an interpreter for substitutions, shell functions or subprocesses.
+    tokens = []
+    pos = 0
+    while pos < len(command):
+        token = _SHELL_TOKEN.match(command, pos)
+        if token is None:
+            raise ValueError("Unparseable shell token")
+        pos = token.end()
+        if token.lastgroup == "operator":
+            tokens.append((True, token[0]))
+        elif token.lastgroup == "word":
+            tokens.append((False, shlex.split(token[0])[0]))
+    segments = []
+    words: list[str] = []
+    redirects: list[tuple[str, str]] = []
+    pending = None
+    for operator, value in tokens:
+        if pending is not None:
+            if operator or not value:
+                raise ValueError("Redirection has no target")
+            redirects.append((pending, value))
+            pending = None
+        elif not operator:
+            words.append(value)
+        elif value in _SHELL_REDIRECT:
+            pending = value
+        elif words or redirects:
+            segments.append((words, redirects))
+            words, redirects = [], []
+    if pending is not None:
+        raise ValueError("Redirection has no target")
+    if words or redirects:
+        segments.append((words, redirects))
+    return segments
+
+
+def _shell_operand(word: str, *, options: bool) -> str:
+    if options and (word.startswith("--") or re.match(r"^[a-zA-Z_][\w]*=", word)):
+        word = word.partition("=")[2]
+    elif options and re.match(r"^-[a-zA-Z]+(?:/|\.{1,2}/|~/)", word):
+        word = re.sub(r"^-[a-zA-Z]+", "", word)
+    if word.startswith("@"):
+        word = word[1:]
+    if re.match(r"^[\w+.-]+://", word) and not word.startswith("file:"):
+        url = urlsplit(word)
+        if url.username is not None or url.password is not None:
+            raise PolicyViolation("Credential-bearing URLs are prohibited.")
+        return ""
+    return word
+
+
+def _shell_args(exe: str, args: list[str]) -> Iterator[tuple[str, bool]]:
+    """Yield lexical operands tagged as read/default or explicit output."""
+    options = True
+    remaining = iter(args)
+    for arg in remaining:
+        if options and arg == "--":
+            options = False
+            continue
+        flag, equal, value = arg.partition("=")
+        output = options and flag in _SHELL_OUTPUT_OPTIONS
+        attached = bool(equal)
+        if options and exe == "curl":
+            if flag in _CURL_CREDENTIAL_OPTIONS:
+                raise PolicyViolation(
+                    "Curl options that supply or load credentials are prohibited."
                 )
-            if any(_SHELL_META.search(a) for a in args):
-                # Resolve potential write targets for the hard fences, but never
-                # grant the native SDK a file effect it cannot bind to an inode.
-                for i, arg in enumerate(args[:-1]):
-                    if arg in {">", ">>", "<"}:
-                        scope.path(args[i + 1], write=arg != "<")
-                return deny(
-                    "Shell redirections and compound commands are prohibited. Use typed Grip tools."
-                )
-            if not _read_probe(exe, args):
-                if _read_probe_arguments(basename, args):
-                    if "/" in exe:
-                        targets.add(str(scope.path(exe)))
-                    automatic = False
-                elif exe == "proscenium" and args in (
-                    ["status"],
-                    ["doctor"],
-                    ["service", "status"],
-                ):
-                    automatic = False
-                elif (
-                    exe == "echo"
-                    and args
-                    and all(
-                        re.fullmatch(r"[a-zA-Z0-9 ._:,-]{1,120}", a) and not a.startswith("-")
-                        for a in args
-                    )
-                ):
-                    automatic = False
-                elif (
-                    len(segments) > 1
-                    and exe == "head"
-                    and len(args) == 2
-                    and args[0] == "-n"
-                    and re.fullmatch(r"[1-9][0-9]?", args[1])
-                ):
-                    automatic = False
+            if arg.startswith("-") and not arg.startswith("--"):
+                for index, short in enumerate(arg[1:], 2):
+                    if short in _CURL_CREDENTIAL_SHORT:
+                        raise PolicyViolation(
+                            "Curl options that supply or load credentials are prohibited."
+                        )
+                    if short in _CURL_OUTPUT_SHORT:
+                        flag, value = "-" + short, arg[index:]
+                        output, attached = True, bool(value)
+                        break
+                    if short in _CURL_VALUE_SHORT:
+                        # Do not mistake characters in a value for clustered flags.
+                        if index == len(arg):
+                            operand = _shell_operand(next(remaining, ""), options=False)
+                        else:
+                            operand = _shell_operand(arg[index:], options=False)
+                        if operand:
+                            yield operand, False
+                        break
                 else:
-                    return deny(
-                        "Command effects cannot be safely bounded. Prefer a typed Grip tool."
-                    )
-            commands.append(exe)
+                    continue
+                if not output:
+                    continue
+        elif options and arg.startswith(("-o", "-O")):
+            flag, value = arg[:2], arg[2:]
+            output, attached = True, bool(value)
+        elif (
+            options and exe == "sort" and (cluster := re.fullmatch(r"-[bdfgiMhnRrusVz]+o(.*)", arg))
+        ):
+            flag, value = "-o", cluster[1]
+            output, attached = True, bool(value)
+        if output:
+            value = value if attached else next(remaining, "")
+            if not value:
+                raise PolicyViolation("Shell output option has no reviewable destination.")
+            if exe == "curl" and flag in {"--write-out", "-w"}:
+                paths = re.findall(r"%output\{(?:>>)?([^}]+)\}", value)
+                if paths:
+                    for path in paths:
+                        yield path, True
+                    continue
+                if value.startswith("@"):
+                    yield _shell_operand(value, options=False), False
+                    continue
+                if "%{" in value:
+                    continue
+            if value != "-":
+                yield value, True
+            continue
+        operand = _shell_operand(arg, options=options)
+        if operand and (not options or not operand.startswith("-")):
+            yield operand, False
+
+
+def _shell_path(value: str, cwd: Path, scope: Scope, *, write: bool = False) -> Path:
+    for prefix in ("$HOME/", "${HOME}/"):
+        if value.startswith(prefix):
+            value = "~/" + value.removeprefix(prefix)
+    if value.startswith(("~", "file:")) or Path(value).is_absolute():
+        path = value
+    else:
+        path = str(cwd / value)
+    resolved = scope.path(path, write=write, require_file=False, allow_system_hardlinks=not write)
+    for private in (default_config_path().parent, Path.home() / ".config/proscenium"):
+        if _overlaps(Path(path).expanduser(), private) or _overlaps(resolved, private.resolve()):
+            raise PolicyViolation("Read private configuration only through grip_read_config.")
+    return resolved
+
+
+def _shell_command_words(words: list[str]) -> tuple[list[str], list[str], bool]:
+    index = 0
+    environment = []
+    while index < len(words) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[index], re.S):
+        environment.append(words[index].partition("=")[2])
+        index += 1
+    prefixed = index != 0
+    while index < len(words) and Path(words[index]).name == "env":
+        prefixed = True
+        if "/" in words[index]:
+            environment.append(words[index])
+        index += 1
+        while index < len(words) and words[index].startswith("-"):
+            option = words[index]
+            index += 1
+            if option == "--":
+                break
+            if option in {"-", "-i", "--ignore-environment"}:
+                continue
+            if option in {"-u", "--unset"} and index < len(words):
+                index += 1
+                continue
+            if option.startswith(("-u", "--unset=")) and option not in {"-u", "--unset="}:
+                continue
+            # Options such as -S and -C change the command or its working directory.
+            raise PolicyViolation("Unsupported env option prevents reviewing the shell command.")
+        while index < len(words) and "=" in words[index]:
+            environment.append(words[index].partition("=")[2])
+            index += 1
+        if index == len(words):
+            raise PolicyViolation("Unfiltered environment dumps are prohibited.")
+    return words[index:], environment, prefixed
+
+
+def _shell(command: str, scope: Scope) -> PolicyResult:
+    if not command.strip() or len(command.encode()) > 16 * 1024 or "\x00" in command:
+        return deny("Shell command is empty, oversized or contains a NUL byte.")
+    if credential_text(command):
+        return deny("Credentials, auth headers and secret values are prohibited.")
+    try:
+        segments = _shell_segments(command.replace("\\\n", ""))
+        if not segments:
+            return deny("Shell command is empty.")
+        lexical = command + " " + " ".join(word for words, _ in segments for word in words)
+        if credential_text(lexical):
+            return deny("Credentials, auth headers and secret values are prohibited.")
+        control = "|".join(
+            sorted(_SERVICE_MUTATIONS | _SHELL_PROCESS_CONTROL | {"try-reload-or-restart", "link"})
+        )
+        if re.search(r"(?i)\b(?:proscenium|uvicorn)\b", lexical) and re.search(
+            rf"(?i)(?<![\w-])(?:{control})(?![\w-])", lexical
+        ):
+            return deny(SELF_RESTART)
+
+        targets = set()
+        directories = {scope.app_root}
+        for words, redirects in segments:
+            words, environment, prefixed = _shell_command_words(words)
+            exe = Path(words[0]).name if words else ""
+            args = words[1:]
+            if (
+                len(segments) == 1
+                and not prefixed
+                and not redirects
+                and not _SHELL_META.search(command)
+                and words
+                and _read_probe(words[0], args)
+            ):
+                return PolicyResult("allow", command, [], "Run a verified read-only probe")
+            if exe in _SHELL_PROCESS_CONTROL:
+                return deny(SELF_RESTART)
+            if exe in {"printenv", "export", "set"} and not args:
+                return deny("Unfiltered environment dumps are prohibited.")
+            operands = list(_shell_args(exe, args))
+            read_args = (
+                exe in _SHELL_READERS
+                or exe == "git"
+                and bool(args)
+                and args[0] in {"diff", "grep", "log", "show", "status", "rev-parse"}
+                or exe == "sed"
+                and not any(a.startswith(("-i", "--in-place")) for a in args)
+                or exe in {"cd", "systemctl", "journalctl"}
+                or _read_probe_arguments(exe, args)
+            )
+            if (
+                exe in _SHELL_CHECKOUT_WRITERS
+                and not read_args
+                and any(
+                    cwd.is_relative_to(root) for cwd in directories for root in scope.project_roots
+                )
+            ):
+                return deny("Direct writes to registered workspaces are prohibited.")
+            next_directories = set()
+            for cwd in directories:
+                for raw in environment:
+                    value = _shell_operand(raw, options=False)
+                    if value and (
+                        "/" in value
+                        or value.startswith("file:")
+                        or re.fullmatch(r"[\w .@+-]+", value)
+                    ):
+                        path = _shell_path(value, cwd, scope)
+                        if "/" in value or path.exists():
+                            targets.add(str(path))
+                for operator, target in redirects:
+                    if operator in {"<<", "<<-", "<<<"} or (
+                        operator in {">&", "<&"} and re.fullmatch(r"\d+-?|-", target)
+                    ):
+                        continue
+                    targets.add(str(_shell_path(target, cwd, scope, write=">" in operator)))
+                if words and "/" in words[0]:
+                    targets.add(str(_shell_path(words[0], cwd, scope)))
+                for value, explicit_output in operands:
+                    if explicit_output:
+                        targets.add(str(_shell_path(value, cwd, scope, write=True)))
+                        continue
+                    path_like = "/" in value or value.startswith((".", "~", "file:"))
+                    if not path_like and not re.fullmatch(r"[\w .@+-]+", value):
+                        continue
+                    path = _shell_path(value, cwd, scope)
+                    if (
+                        path_like
+                        or path.exists()
+                        or (
+                            not read_args
+                            and (
+                                Path(value).suffix
+                                or cwd != scope.app_root
+                                or exe in _SHELL_PATH_WRITERS
+                            )
+                        )
+                    ):
+                        if not read_args:
+                            path = _shell_path(value, cwd, scope, write=True)
+                        targets.add(str(path))
+                    if exe == "cd" and path.is_dir():
+                        next_directories.add(path)
+            directories.update(next_directories)
+            if len(directories) > 16:
+                return deny("Shell working directories cannot be safely reviewed.")
         return PolicyResult(
-            "allow" if automatic else "ask",
+            "ask",
             command,
             sorted(targets),
-            "Run " + " | ".join(commands) + " from the Proscenium checkout",
+            "Run shell command from the Proscenium checkout (review the exact command before approving)",
         )
     except PolicyViolation as exc:
         return deny(str(exc))

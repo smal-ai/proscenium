@@ -39,6 +39,7 @@ V = {"schema_version": "1.0"}
 BASE = "/api/v1/grip"
 ORIGIN = "http://127.0.0.1:8765"
 OWNER = Caller("owner", "owner-test")
+NATIVE_GIT_GREP = "/usr/bin/git grep -n -i -E 'corrupt provider output|scanline' -- docs agent | /usr/bin/head -45"
 
 
 def profile(identity, **changes):
@@ -105,6 +106,11 @@ class FakeNative:
         self.streams = {}
         self.sdk_options = []
         self.view_paths = {}
+        self.shell_commands = {}
+        self.tool_failures = {}
+        self.completion_request = {"kind": "custom-tool", "args": {"summary": "Done"}}
+        self.permission_requests = []
+        self.permission_results = []
 
     async def create_session(self, **settings):
         return await self._sdk_session(None, settings)
@@ -150,9 +156,13 @@ class FakeNative:
                 )
 
             async def permission(self, kind, call_id, **fields):
-                return await callbacks["on_permission_request"](
-                    {"kind": kind, "toolCallId": call_id, **fields}, {"session_id": self.session_id}
+                request = {"kind": kind, "toolCallId": call_id, **fields}
+                sdk.permission_requests.append(request)
+                result = await callbacks["on_permission_request"](
+                    request, {"session_id": self.session_id}
                 )
+                sdk.permission_results.append(result)
+                return result
 
             async def send(self, text, *, client_turn_id, **kwargs):
                 sdk.sends.append(text)
@@ -192,11 +202,71 @@ class FakeNative:
                 if text in sdk.view_paths:
                     path = sdk.view_paths[text]
                     call_id = uuid4().hex
-                    assert self.pretool(call_id, "view", {"path": path}) == {
-                        "permissionDecision": "ask"
+                    args = {"path": path}
+                    hook = self.pretool(call_id, "view", args)
+                    if hook.get("permissionDecision") == "deny":
+                        sdk.pretool_denials.append("deny")
+                        sdk.executed.append("reject")
+                    else:
+                        assert hook == {}
+                        self.event(
+                            "tool.execution_start",
+                            toolCallId=call_id,
+                            toolName="view",
+                            arguments=args,
+                        )
+                        permission = await self.permission(
+                            "read",
+                            call_id,
+                            toolName=None,
+                            path=path,
+                            intention="View file or directory",
+                        )
+                        sdk.executed.append(permission.kind)
+                        self.event(
+                            "tool.execution_complete",
+                            toolCallId=call_id,
+                            success=permission.kind == "approve-once",
+                        )
+                if text == "fetch docs":
+                    call_id = uuid4().hex
+                    args = {"url": "https://example.com/docs"}
+                    assert self.pretool(call_id, "web_fetch", args) == {}
+                    result = await self.permission("url", call_id, intention="Fetch docs", **args)
+                    sdk.executed.append(result.kind)
+                if text == "complete task":
+                    call_id = uuid4().hex
+                    args = {"summary": "Done"}
+                    assert self.pretool(call_id, "task_complete", args) == {
+                        "permissionDecision": "allow"
                     }
-                    permission = await self.permission("read", call_id, toolName="view", path=path)
-                    sdk.executed.append(permission.kind)
+                    self.event(
+                        "tool.execution_start",
+                        toolCallId=call_id,
+                        toolName="task_complete",
+                        arguments=args,
+                    )
+                    request = sdk.completion_request
+                    result = await self.permission(
+                        request["kind"],
+                        call_id,
+                        **{k: v for k, v in request.items() if k != "kind"},
+                    )
+                    sdk.executed.append(result.kind)
+                    self.event(
+                        "tool.execution_complete",
+                        toolCallId=call_id,
+                        success=result.kind == "approve-once",
+                    )
+                if text in sdk.tool_failures:
+                    call_id = uuid4().hex
+                    self.event("tool.execution_start", toolCallId=call_id, toolName="view")
+                    self.event(
+                        "tool.execution_complete",
+                        toolCallId=call_id,
+                        success=False,
+                        error=sdk.tool_failures[text],
+                    )
                 invocation = sdk.host_calls.get(text)
                 if text == "update config":
                     invocation = (
@@ -232,22 +302,40 @@ class FakeNative:
                         toolCallId=call_id,
                         success=result.result_type == "success",
                     )
-                if text in {"change", "blocked", "interrupted shell"}:
-                    command = "cat .env" if text == "blocked" else "echo x"
-                    args = {"command": command}
+                if text in {"change", "blocked", "interrupted shell"} or text in sdk.shell_commands:
+                    command = sdk.shell_commands.get(
+                        text, "cat .env" if text == "blocked" else "echo x"
+                    )
+                    args = {"command": command, "description": "Run a diagnostic"}
                     call_id = uuid4().hex
                     sdk.last_shell_call = call_id
-                    assert self.pretool(call_id, "bash", args)["permissionDecision"] == "ask"
+                    hook = self.pretool(call_id, "bash", args)
                     self.event(
                         "tool.execution_start", toolCallId=call_id, toolName="bash", arguments=args
                     )
-                    result = await self.permission("shell", call_id, fullCommandText=command)
-                    sdk.executed.append(result.kind)
+                    if hook.get("permissionDecision") == "deny":
+                        sdk.pretool_denials.append("deny")
+                        outcome = "reject"
+                        error = {"error": {"message": hook["permissionDecisionReason"]}}
+                    else:
+                        assert hook == {}
+                        result = await self.permission(
+                            "shell",
+                            call_id,
+                            toolName=None,
+                            fullCommandText=command,
+                            shellType="bash",
+                            intention=args["description"],
+                        )
+                        outcome = result.kind
+                        error = {}
+                    sdk.executed.append(outcome)
                     self.event(
                         "tool.execution_complete",
                         toolCallId=call_id,
-                        success=result.kind == "approve-once",
+                        success=outcome == "approve-once",
                         shellExecution={"exitCode": 130 if text == "interrupted shell" else 0},
+                        **error,
                     )
                 if text in {
                     "missing pretool",
@@ -260,12 +348,7 @@ class FakeNative:
                         result = self.pretool(call_id, "bash", {"command": "echo x"})
                         sdk.pretool_denials.append(result["permissionDecision"])
                     if text == "mismatched args":
-                        assert (
-                            self.pretool(call_id, "bash", {"command": "echo y"})[
-                                "permissionDecision"
-                            ]
-                            == "ask"
-                        )
+                        assert self.pretool(call_id, "bash", {"command": "echo y"}) == {}
                     if text == "native file write":
                         result = self.pretool(call_id, "edit", {"path": "docs/grip-note"})
                         sdk.pretool_denials.append(result["permissionDecision"])
@@ -972,82 +1055,99 @@ def scope(tmp_path):
     [
         ("systemctl --user status comfyui-local", "ask"),
         ("journalctl --user -u comfyui-local -n 20 --no-pager", "ask"),
-        ("journalctl --user -n 201 --no-pager", "deny"),
-        ("journalctl --user -n 20", "deny"),
+        ("journalctl --user -n 201 --no-pager", "ask"),
+        ("journalctl --user -n 20", "ask"),
         ("nvidia-smi", "ask"),
         ("lms ls", "ask"),
-        ("git status", "deny"),
+        ("git status", "ask"),
+        ("git log", "ask"),
+        (NATIVE_GIT_GREP, "ask"),
         ("proscenium status", "ask"),
         ("proscenium doctor", "ask"),
         ("proscenium service status", "ask"),
         ("proscenium service restart", "deny"),
         ("proscenium service uninstall", "deny"),
-        ("curl -s http://127.0.0.1:8188/system_stats", "deny"),
-        ("systemctl --user restart comfyui-local", "deny"),
-        ("lms load model", "deny"),
-        ("git branch -D old", "deny"),
-        ("echo x > docs/note", "deny"),
-        ("git status | head -n 3", "deny"),
-        ("curl -X POST http://127.0.0.1:8188/queue", "deny"),
-        ("sed -i s/hello/goodbye/ docs/note", "deny"),
-        ("nvidia-smi | head -n 3", "ask"),
-        ("git diff", "deny"),
-        ("git show", "deny"),
-        ("git remote -v", "deny"),
-        ("curl http://127.0.0.1:8188/undocumented", "deny"),
-        ("nvidia-smi | head -n 3", "ask"),
-        ("git diff", "deny"),
-        ("git show", "deny"),
-        ("git remote -v", "deny"),
-        ("curl http://127.0.0.1:8188/undocumented", "deny"),
-        ("nvidia-smi | head -n 3", "ask"),
-        ("git diff", "deny"),
-        ("git show", "deny"),
-        ("git remote -v", "deny"),
-        ("curl http://127.0.0.1:8188/undocumented", "deny"),
-        ("nvidia-smi | head -n 3", "ask"),
-        ("git diff", "deny"),
-        ("git show", "deny"),
-        ("git remote -v", "deny"),
-        ("curl http://127.0.0.1:8188/undocumented", "deny"),
-        ("nvidia-smi | head -n 3", "ask"),
-        ("git diff", "deny"),
-        ("git show", "deny"),
-        ("git remote -v", "deny"),
-        ("curl http://127.0.0.1:8188/undocumented", "deny"),
-        ("nvidia-smi | head -n 3", "ask"),
-        ("git diff", "deny"),
-        ("git show", "deny"),
-        ("git remote -v", "deny"),
-        ("curl http://127.0.0.1:8188/undocumented", "deny"),
-        ("nvidia-smi | head -n 3", "ask"),
-        ("git diff", "deny"),
-        ("git show", "deny"),
-        ("git remote -v", "deny"),
-        ("curl http://127.0.0.1:8188/undocumented", "deny"),
+        ("curl -s http://127.0.0.1:8188/history", "ask"),
+        ("curl -X POST http://127.0.0.1:8188/queue", "ask"),
+        ("curl --config docs/note http://127.0.0.1:8188", "ask"),
+        ("systemctl --user daemon-reload", "ask"),
+        ("systemctl --user restart comfyui-local", "ask"),
+        ("make build-frontend", "ask"),
+        ("lms load qwen", "ask"),
+        ("git branch -d old", "ask"),
+        ("echo x > docs/note", "ask"),
+        ("sed -i s/hello/goodbye/ docs/note", "ask"),
+        ("rg -n 'text > pattern | other' docs && ls docs", "ask"),
+        ("head ../inactive/scene.blend", "ask"),
+        ("python3 tools/check.py", "ask"),
+        ("command ls docs\nhead docs/note", "ask"),
         ("cat .env", "deny"),
         ("cat .env.local", "deny"),
+        ("cat '.en''v'", "deny"),
         ("cat secret-link", "deny"),
+        ("cat ~/.config/proscenium/config.json", "deny"),
+        ("cat ~/.cache/huggingface/token", "deny"),
+        ("cat ~/.config/gcloud/application_default_credentials.json", "deny"),
+        ("cat < .env", "deny"),
+        ('curl -H "Authorization: Bearer tok" http://127.0.0.1:8188/history', "deny"),
+        ("curl http://user:pass@127.0.0.1:8188/history", "deny"),
         ("env | grep TOKEN", "deny"),
+        ("env -i SAMPLE=1", "deny"),
+        ("env -u SAMPLE", "deny"),
+        ("env -S 'curl -u alice:synthetic_pw' http://127.0.0.1:8188/history", "deny"),
+        ("SAMPLE=.env ls docs", "deny"),
+        ("env SAMPLE=./secret-link ls docs", "deny"),
+        ("env -i SAMPLE=../private/config.json ls docs", "deny"),
+        ("env GH_TOKEN=synthetic_pw ls docs", "deny"),
         ("echo $GITHUB_TOKEN", "deny"),
         ("systemctl --user restart proscenium.service", "deny"),
+        ("systemctl --user try-restart proscenium.service", "deny"),
+        ("systemctl --user edit prosce'nium'.service", "deny"),
+        ("systemctl --user revert proscenium.service", "deny"),
         ("proscenium service stop", "deny"),
         ("kill 401", "deny"),
+        ("pkill -f proscenium", "deny"),
         ("pkill -f uvicorn", "deny"),
+        ("echo x > ../active/scene.blend", "deny"),
         ("echo x > ../inactive/note", "deny"),
         ("echo x > link-active/note", "deny"),
+        ('echo x >> "../active/scene.blend"', "deny"),
+        ("echo x &> ../active/scene.blend", "deny"),
+        ("echo x > ~/.config/systemd/user/proscenium.service.d/override.conf", "deny"),
+        ("echo x > ~/.config/proscenium/config.json", "deny"),
+        ("echo x > ../data/other", "deny"),
+        ("echo x | tee ../inactive/scene.blend", "deny"),
         ("sed -i s/a/b/ ../inactive/note", "deny"),
-        ("eval 'git status'", "deny"),
-        ("base64 -d file | sh", "deny"),
+        ("sort --output=../inactive/scene.blend docs/note", "deny"),
+        ("sort -uo../inactive/scene.blend docs/note", "deny"),
+        ("git diff --output=docs/new.patch", "ask"),
+        ("git diff --output=../active/out.patch", "deny"),
+        ("git diff --output ../active/out.patch", "deny"),
+        ("git diff -o ../active/out.patch", "deny"),
+        ("git diff -o../active/out.patch", "deny"),
+        ("wget -O../active/out.patch http://127.0.0.1:8188/history", "deny"),
+        ("wget --output-document=../active/out.patch http://127.0.0.1:8188/history", "deny"),
+        ("curl -o docs/output http://127.0.0.1:8188/history", "ask"),
+        ("curl -sD../active/headers http://127.0.0.1:8188/history", "deny"),
+        ("curl -c ../active/jar http://127.0.0.1:8188/history", "deny"),
+        ("curl --dump-header=../active/headers http://127.0.0.1:8188/history", "deny"),
+        (
+            "curl --write-out '%output{>>../active/metrics}%{http_code}' http://127.0.0.1:8188/history",
+            "deny",
+        ),
+        ("curl --write-out '%{http_code}' http://127.0.0.1:8188/history", "ask"),
+        ("cd ../active && touch newfile", "deny"),
+        ("git -C../inactive branch -d old", "deny"),
         ("echo '", "deny"),
-        ("python -c 'import os'", "deny"),
-        ("git -c alias.x=sh x", "deny"),
-        ("nvidia-smi --gpu-reset", "deny"),
-        ("curl --config docs/note http://127.0.0.1:8188", "deny"),
+        ("echo \x00", "deny"),
+        ("   ", "deny"),
+        pytest.param("echo " + "é" * 8192, "deny", id="oversized-utf8"),
     ],
 )
 def test_shell_policy(scope, command, expected):
-    assert classify("shell", "bash", {"fullCommandText": command}, scope).disposition == expected
+    result = classify("shell", "bash", {"fullCommandText": command}, scope)
+    assert result.disposition == expected
+    assert result.command_text == (command if expected == "ask" else "")
 
 
 def test_automatic_shell_probe_binds_trusted_system_binary(scope, tmp_path, monkeypatch):
@@ -1060,6 +1160,9 @@ def test_automatic_shell_probe_binds_trusted_system_binary(scope, tmp_path, monk
         ("systemctl", "ask"),
         (str(fake), "ask"),
         ("/usr/bin/systemctl", "allow"),
+        ("FOO=1 /usr/bin/systemctl", "ask"),
+        ("env /usr/bin/systemctl", "ask"),
+        ("env -i -u FOO BAR=1 /usr/bin/systemctl", "ask"),
     ):
         result = classify(
             "shell", "bash", {"command": f"{executable} --user status comfyui-local"}, scope
@@ -1105,6 +1208,8 @@ def test_native_view_credentials_cannot_open_an_approval_card(runtime):
     pair(client, services)
     for i, path in enumerate(
         (
+            str(APP_ROOT / ".env"),
+            str(APP_ROOT / ".git/config"),
             "~/.config/gcloud/application_default_credentials.json",
             "custom/application_default_credentials.json",
         )
@@ -1113,7 +1218,196 @@ def test_native_view_credentials_cannot_open_an_approval_card(runtime):
         native.view_paths[prompt] = path
         assert post(client, "/requests", request_id=f"read-{i}", text=prompt).status_code == 202
         wait_state(client, lambda s: s["active_work"] is None)
-    assert native.executed == ["reject", "reject"] and not decisions(grip)
+    assert native.pretool_denials == ["deny"] * 4
+    assert not native.permission_requests and not decisions(grip)
+
+
+def test_native_read_wire_auto_allows_checkout_docs(runtime):
+    client, services, grip, native, _ = runtime
+    pair(client, services)
+    native.view_paths["read docs"] = str(APP_ROOT / "docs")
+    assert post(client, "/requests", request_id="read-docs", text="read docs").status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.permission_requests[0]["toolName"] is None
+    (result,) = native.permission_results
+    assert result.kind == "approve-once" and not result.approved_interactively
+    completed = [
+        e["payload"]
+        for e in grip.replay_events(0, 100)["events"]
+        if e["event_type"] == "tool.completed"
+    ]
+    assert [(e["name"], e["state"]) for e in completed] == [("view", "completed")]
+    assert not decisions(grip)
+
+
+def test_native_read_wire_asks_outside_safe_roots(runtime, tmp_path):
+    client, services, grip, native, _ = runtime
+    pair(client, services)
+    target = tmp_path / "diagnostics.txt"
+    target.write_text("diagnostics")
+    native.view_paths["read diagnostics"] = str(target)
+    assert (
+        post(client, "/requests", request_id="read-elsewhere", text="read diagnostics").status_code
+        == 202
+    )
+    decision = card(client)
+    assert decision["tool_name"] == "view" and decision["target_paths"] == [str(target)]
+    assert answer(client, decision, "approve_once").status_code == 200
+    wait_state(client, lambda s: s["active_work"] is None)
+    (result,) = native.permission_results
+    assert result.kind == "approve-once" and result.approved_interactively
+
+
+def test_native_shell_wire_without_tool_name_or_resolved_cwd_asks_once(runtime):
+    client, services, grip, native, _ = runtime
+    pair(client, services)
+    native.shell_commands["search checkout"] = NATIVE_GIT_GREP
+    assert post(client, "/requests", request_id="search", text="search checkout").status_code == 202
+    decision = card(client)
+    assert decision["tool_name"] == "bash" and decision["command_text"] == NATIVE_GIT_GREP
+    (request,) = native.permission_requests
+    assert request["toolName"] is None and "resolvedWorkingDirectory" not in request
+    assert not native.executed
+    assert answer(client, decision, "approve_once").status_code == 200
+    wait_state(client, lambda s: s["active_work"] is None)
+    (result,) = native.permission_results
+    assert result.kind == "approve-once" and result.approved_interactively
+    assert native.executed == ["approve-once"] and not mutation_markers(grip)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat .env",
+        "cat ~/.config/proscenium/config.json",
+        "cat ~/.cache/huggingface/token",
+        "cat ~/.config/gcloud/application_default_credentials.json",
+        'curl -H "Authorization: Bearer tok" http://127.0.0.1:8188/history',
+        "systemctl --user restart proscenium.service",
+        "proscenium service restart",
+        "pkill -f proscenium",
+        "echo x > ~/.config/systemd/user/proscenium.service.d/override.conf",
+        "echo x > ~/.config/proscenium/config.json",
+        "echo x > {project}/scene.blend",
+        "git diff --output={project}/out.patch",
+        "git diff --output {project}/out.patch",
+        "curl -u alice:synthetic_pw http://127.0.0.1:8188/history",
+        "FOO=1 curl -u alice:synthetic_pw http://127.0.0.1:8188/history",
+        "env FOO=1 curl -u alice:synthetic_pw http://127.0.0.1:8188/history",
+        "env -i -u FOO BAR=1 /usr/bin/curl -u alice:synthetic_pw http://127.0.0.1:8188/history",
+        "env --unset=FOO -- BAR=1 curl -u alice:synthetic_pw http://127.0.0.1:8188/history",
+        "curl -sualice:synthetic_pw http://127.0.0.1:8188/history",
+        "curl --user alice:synthetic_pw http://127.0.0.1:8188/history",
+        "curl --user=alice:synthetic_pw http://127.0.0.1:8188/history",
+        "curl -U proxy:synthetic_pw http://127.0.0.1:8188/history",
+        "curl --proxy-user=proxy:synthetic_pw http://127.0.0.1:8188/history",
+        "curl --oauth2-bearer synthetic_pw http://127.0.0.1:8188/history",
+        "curl --netrc-file synthetic_pw http://127.0.0.1:8188/history",
+        "curl --key synthetic_pw http://127.0.0.1:8188/history",
+        "curl --pass=synthetic_pw http://127.0.0.1:8188/history",
+        "curl --proxy-pass=synthetic_pw http://127.0.0.1:8188/history",
+        "curl --proxy-key=synthetic_pw http://127.0.0.1:8188/history",
+    ],
+)
+def test_denied_native_shell_stops_before_permission(runtime, command):
+    client, services, grip, native, config = runtime
+    if "{project}" in command:
+        project = config.parent.parent / "project"
+        register(services, project, "shell-deny-project")
+        command = command.format(project=project)
+    result = classify(
+        "shell", "bash", {"fullCommandText": command}, grip_tools.build_scope(services)
+    )
+    assert result.disposition == "deny" and not result.command_text
+    assert "synthetic_pw" not in result.summary
+    pair(client, services)
+    native.shell_commands["blocked diagnostic"] = command
+    assert (
+        post(client, "/requests", request_id="blocked", text="blocked diagnostic").status_code
+        == 202
+    )
+    wait_state(client, lambda s: s["active_work"] is None)
+    assert native.pretool_denials == ["deny"]
+    assert not native.permission_requests and not decisions(grip)
+    assert "synthetic_pw" not in json.dumps(grip.replay_events(0, 100))
+
+
+def test_native_url_wire_uses_native_permission(runtime, monkeypatch):
+    client, services, grip, native, _ = runtime
+    monkeypatch.setattr(
+        grip_tools.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(0, 0, 0, "", ("93.184.216.34", 443))],
+    )
+    pair(client, services)
+    assert post(client, "/requests", request_id="fetch", text="fetch docs").status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    (request,) = native.permission_requests
+    (result,) = native.permission_results
+    assert request["kind"] == "url" and "toolName" not in request
+    assert result.kind == "approve-once" and not result.approved_interactively
+    assert not decisions(grip)
+
+
+def test_native_task_complete_needs_no_owner_decision_or_activity_row(runtime):
+    client, services, grip, native, _ = runtime
+    pair(client, services)
+    assert post(client, "/requests", request_id="complete", text="complete task").status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    (result,) = native.permission_results
+    assert result.kind == "approve-once" and not result.approved_interactively
+    assert not decisions(grip)
+    assert not any(
+        e["event_type"].startswith("tool.") for e in grip.replay_events(0, 100)["events"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("permission", "expected"),
+    [
+        ({"kind": "task_complete", "args": {"summary": "Done"}}, "approve-once"),
+        ({"kind": "shell", "fullCommandText": "echo x"}, "reject"),
+        ({"kind": "read", "path": "docs"}, "reject"),
+        ({"kind": "custom-tool", "managedApprovalRequired": True}, "reject"),
+        ({"kind": "custom-tool", "args": {"summary": "Different call"}}, "reject"),
+    ],
+)
+def test_native_task_complete_permission_binds_kind_and_arguments(runtime, permission, expected):
+    client, services, grip, native, _ = runtime
+    pair(client, services)
+    native.completion_request = permission
+    assert post(client, "/requests", request_id="complete", text="complete task").status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    (request,) = native.permission_requests
+    (result,) = native.permission_results
+    assert "toolName" not in request and result.kind == expected
+    assert not decisions(grip)
+
+
+@pytest.mark.parametrize(
+    ("error", "summary"),
+    [
+        ({"message": "Permission declined by owner"}, "Permission declined by owner"),
+        (
+            {"message": "Permission  declined\tby owner\naccess_token=ghp_synthetic_marker"},
+            "Permission declined by owner [redacted]",
+        ),
+        ("x" * 260, "x" * 240),
+        ({"message": " \n\t"}, "Tool failed"),
+    ],
+)
+def test_failed_native_tool_activity_reports_sanitised_error(runtime, error, summary):
+    client, services, _, native, _ = runtime
+    pair(client, services)
+    native.tool_failures["fail view"] = error
+    assert post(client, "/requests", request_id="failed-view", text="fail view").status_code == 202
+    wait_state(client, lambda s: s["active_work"] is None)
+    response = client.get(BASE + "/events", params={"limit": 100})
+    assert response.status_code == 200 and "ghp_synthetic_marker" not in response.text
+    (completed,) = [
+        e["payload"] for e in response.json()["events"] if e["event_type"] == "tool.completed"
+    ]
+    assert completed["state"] == "failed" and completed["summary"] == summary
 
 
 @pytest.mark.parametrize(
@@ -1241,8 +1535,14 @@ def test_native_sdk_options_and_shared_client(tmp_path):
             and settings["custom_agents"] == []
             and not settings["enable_skills"]
         )
-        assert set(settings["available_tools"]) == {"view", "bash", "web_fetch", "ask_user"}
-        assert "ask_user" in resumed["available_tools"]
+        assert set(settings["available_tools"]) == {
+            "view",
+            "bash",
+            "web_fetch",
+            "ask_user",
+            "task_complete",
+        }
+        assert resumed["available_tools"] == settings["available_tools"]
         assert resumed["resumed_session"] == "saved" and not resumed["continue_pending_work"]
         assert (
             stat.S_IMODE(Path(settings["large_output"]["output_directory"]).stat().st_mode) == 0o700
