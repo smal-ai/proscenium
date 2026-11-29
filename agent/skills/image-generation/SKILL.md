@@ -81,3 +81,46 @@ description: Generate or correct project concept images with the configured, bud
   Dependent scenes/storyboards retain exact version pins until explicit adoption.
   Never silently replace requested inference with SVG/vector drawings or use relative
   workspace viewer links as browser URLs. Report retained artefact identities.
+
+## FLUX.2 prompting craft (`comfy-image-1`)
+
+The four-step distilled Klein 4B recipe sends your exact prompt to the `qwen_3_4b`
+CLIP encoder without prompt upsampling. See [BFL's prompting reference](https://docs.bfl.ml/guides/prompting_unified_reference).
+
+- **Subject first.** Write natural prose, not comma-separated keyword lists. Lead
+  with subject and action, then describe style, setting, light, mood and camera.
+  Aim for 30–80 words per frame (10–30 for rough exploration). For a consistent
+  series, end prose prompts with `Style: [style]. Mood: [mood].`
+- **Positive phrasing only.** `ConditioningZeroOut` zeroes negative text conditioning,
+  so there is no negative prompt. Instead of “no blur”, “no text” or “no people”,
+  write “sharp focus throughout”, “clean empty backdrop” or “an empty street”.
+- **Camera, light and composition.** Pick details that serve the shot:
+  - Lens: 24mm wide, 35mm documentary, 50mm neutral, 85mm portrait, 135mm+ telephoto,
+    macro or anamorphic. Aperture: f/1.4–f/2.8 for shallow depth of field, f/8–f/16 for deep focus.
+  - Light: name the source, direction and softness. Try golden hour, blue hour,
+    overcast, Rembrandt, rim light or backlighting, practical lighting or a softbox key.
+    Specify diffused or harsh direct light, e.g. “a softbox key light from upper left”.
+  - Composition: rule of thirds, leading lines, foreground/background layers,
+    low, high or Dutch angle, symmetry or negative space.
+- **Hex colours on named objects.** Write “walls in hex #C4725A” or “coat in deep
+  teal hex #1B6B6F”. Never leave a hex colour unassigned.
+- **Fixed seed, one change.** For VLM corrections or a frame series, keep the decimal
+  `seed` fixed and change one element per run. For multi-subject or production series,
+  use prose or compact JSON as prompt text with only the fields needed: `scene`, `subjects`,
+  `style`, `color_palette`, `lighting`, `mood`, `background`, `composition`, `camera`.
+- **Single-reference edits.** With one `reference_artifact_ids` entry, use three parts:
+  1. Name the exact target by position, size, colour or what it is next to.
+  2. State what changes and into what: give the exact hex, material, quoted text or pose.
+  3. List every major detail that must stay unchanged, such as framing, lighting,
+     pose, facial identity, texture and background.
+- **Multi-reference composites.** Use up to four ordered `ReferenceLatent` inputs.
+  Put the base scene first as `image 1`. Name inputs in `reference_artifact_ids` order
+  (`image 1`, `image 2`, up to `image 4`), not `@` mentions or FLUX 3 layout syntax.
+  Give each one role: subject, asset/prop, setting or style. Specify how the pieces
+  interact and inherit lighting: “The character from image 2 sits at the table in
+  image 1, lit by the warm window light of image 1.”
+- **Character continuity.** Repeat one verbatim character description block across
+  shots and use the approved anchor frame as `image 1` for continuity-led shots.
+- **Typography and graphics.** Put short exact text early in quotation marks, e.g.
+  `"EXIT"`, with placement, lettering style, size and hex colour. Use an overlay
+  for complex UI labels when exact layout matters.
