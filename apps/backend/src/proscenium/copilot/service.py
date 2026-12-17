@@ -398,9 +398,17 @@ class Copilot:
         try:
             if project_id:
                 self.services.gate.close(project_id)
-                with self.services.registry.project_store(project_id).transaction() as tx:
-                    if tx.all("requests"):
-                        self.state.fence(tx, "awaiting_resume")
+                try:
+                    with self.services.registry.project_store(project_id).transaction() as tx:
+                        if tx.all("requests"):
+                            self.state.fence(tx, "awaiting_resume")
+                except DomainError as exc:
+                    if exc.code not in {
+                        "not_found",
+                        "source_unavailable",
+                        "project_location_conflict",
+                    }:
+                        raise
         finally:
             if self.worker:
                 self.worker.cancel()

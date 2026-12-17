@@ -1,6 +1,7 @@
 """Dependency container. Feature routers consume this single accepted shared API."""
 
 import asyncio
+import logging
 import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -23,6 +24,11 @@ from proscenium.db.registry import Registry
 from proscenium.jobs import JobService
 from proscenium.jobs.gate import ExecutionGate
 from proscenium.jobs.resources import Resources
+
+_LOG = logging.getLogger(__name__)
+_UNAVAILABLE_STARTUP_CODES = frozenset(
+    {"not_found", "source_unavailable", "project_location_conflict"}
+)
 
 
 def _project_lock(runtime: Path) -> Ownership:
@@ -127,8 +133,13 @@ class Services:
             registry.on_registry_commit = services._registry_commit
             active = registry.active_id()
             if active:
-                services.acquire_project(active)
-                services.reconcile_project_projection(active)
+                try:
+                    services.acquire_project(active, create=False)
+                    services.reconcile_project_projection(active)
+                except DomainError as exc:
+                    if exc.code not in _UNAVAILABLE_STARTUP_CODES:
+                        raise
+                    services._release_unavailable_active_project(active, exc)
             return services
         except Exception:
             if services is not None:
@@ -157,12 +168,26 @@ class Services:
         if namespaces & {"registry", "projects"}:
             self.event_signals.notify()
 
-    def acquire_project(self, project_id: str) -> None:
+    def acquire_project(self, project_id: str, *, create: bool = True) -> None:
         if project_id not in self.project_ownership:
-            store = self.registry.project_store(project_id)
+            store = self.registry.project_store(project_id, create=create)
             self.project_ownership[project_id] = _project_lock(store.path.parent)
         # Activation never opens execution. W01 resumes after reconciliation explicitly.
         self.gate.close(project_id)
+
+    def _release_unavailable_active_project(self, project_id: str, reason: DomainError) -> None:
+        owner = self.project_ownership.pop(project_id, None)
+        if owner is not None:
+            owner.close()
+        self.gate.close(project_id)
+        self.registry.deactivate_unavailable(project_id)
+        _LOG.warning(
+            "Active project %s is unavailable on startup (%s: %s); "
+            "cleared active binding and marked project unavailable.",
+            project_id,
+            reason.code,
+            reason.message,
+        )
 
     def _profile_state(self, tx: Any) -> dict[str, Any]:
         return tx.get("private", "configuration.profiles", required=False) or dict(
@@ -193,9 +218,10 @@ class Services:
                     raise DomainError("not_found", 404, "Unknown authoring profile.")
             else:
                 active = tx.get("registry", "active", required=False)
+                active_id = active.get("project_id") if active else None
                 project_settings = (
-                    tx.get("private", "settings:" + active["project_id"], required=False)
-                    if active
+                    tx.get("private", "settings:" + active_id, required=False)
+                    if active_id
                     else None
                 )
                 selected = by_id.get((project_settings or {}).get("default_profile_id"))
