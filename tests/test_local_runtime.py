@@ -25,6 +25,7 @@ from proscenium.api.errors import DomainError
 from proscenium.app import create_app
 from proscenium.auth import Caller
 from proscenium.configuration import Settings, _read_dotenv
+from proscenium.control import control_request, control_socket_path
 from proscenium.copilot.native import (
     BINARY_SHA256,
     SHARED_INSTRUCTIONS,
@@ -37,6 +38,7 @@ from proscenium.copilot.native import (
 )
 from proscenium.copilot.service import retired_housekeeping
 from proscenium.db.ownership import Ownership
+from proscenium.db.registry import active_binding_revision
 from proscenium.db.store import Transaction
 from proscenium.projects import service as project_service
 from proscenium.projects.service import Projects
@@ -1372,6 +1374,244 @@ def test_project_and_image_survive_quiet_restart(tmp_path):
         assert services.extension("copilot").native is None
         assert services.extension("lifecycle").errors == {}
     assert services.ownership.file.closed
+
+
+@pytest.mark.parametrize("reason", ["deleted", "empty_recreated", "replaced_with_symlink"])
+def test_startup_deactivates_missing_active_project_and_allows_switching(tmp_path, reason):
+    settings = Settings(
+        data_directory=tmp_path / "machine",
+        frontend_directory=FRONTEND,
+        profiles=(deepcopy(AUTHORING),),
+    )
+    root_one = tmp_path / "project-one"
+    root_two = tmp_path / "project-two"
+    with TestClient(create_app(settings), base_url=settings.origin) as browser:
+        pair(browser)
+        project_one = command(
+            browser,
+            "/api/v1/projects",
+            {"path": str(root_one), "create": True, "name": "Gone project"},
+        )
+        project_two = command(
+            browser,
+            "/api/v1/projects",
+            {"path": str(root_two), "create": True, "name": "Surviving project"},
+        )
+        activation = command(
+            browser,
+            f"/api/v1/projects/{project_one['project_id']}/activate",
+            {
+                "project_id": project_one["project_id"],
+                "expected_revision": project_one["state_revision"],
+            },
+        )
+        initial_binding_revision = active_binding_revision(
+            browser.app.state.services.registry.store
+        )
+        assert initial_binding_revision == 0
+
+    other = tmp_path / "elsewhere"
+    shutil.rmtree(root_one)
+    if reason == "empty_recreated":
+        root_one.mkdir()
+    elif reason == "replaced_with_symlink":
+        other.mkdir()
+        root_one.symlink_to(other)
+
+    with TestClient(create_app(settings), base_url=settings.origin) as browser:
+        pair(browser)
+        services = browser.app.state.services
+        assert services.registry.active_id() is None
+        assert active_binding_revision(services.registry.store) is None
+        assert (
+            control_request(control_socket_path(settings), {"action": "status"})[
+                "active_project_id"
+            ]
+            is None
+        )
+        assert services.resolve_grip_model() == ("authoring", "gpt-6.1-sol")
+        assert services.extension("lifecycle").errors == {}
+        if reason == "empty_recreated":
+            assert not (root_one / ".proscenium").exists()
+        elif reason == "replaced_with_symlink":
+            assert not (other / ".proscenium").exists()
+
+        listed = {row["project_id"]: row for row in browser.get("/api/v1/projects").json()["items"]}
+        unavailable = listed[project_one["project_id"]]
+        assert unavailable["state"] == "unavailable"
+        assert unavailable["path"] == str(root_one)
+        assert unavailable["repository_id"] == project_one["repository_id"]
+        assert unavailable["state_revision"] == activation["state_revision"] + 1
+
+        retry_op = str(uuid4())
+        retry_missing = browser.post(
+            f"/api/v1/projects/{project_one['project_id']}/activate",
+            json={
+                "schema_version": "1.0",
+                "operation_id": retry_op,
+                "project_id": project_one["project_id"],
+                "expected_revision": unavailable["state_revision"],
+            },
+            headers={"Idempotency-Key": retry_op},
+        )
+        assert retry_missing.status_code in {400, 403, 404}
+
+        switched = command(
+            browser,
+            f"/api/v1/projects/{project_two['project_id']}/activate",
+            {
+                "project_id": project_two["project_id"],
+                "expected_revision": project_two["state_revision"],
+            },
+        )
+        assert switched["state"] == "awaiting_resume"
+        assert services.registry.active_id() == project_two["project_id"]
+        assert active_binding_revision(services.registry.store) == initial_binding_revision + 2
+        snap = browser.get(f"/api/v1/projects/{project_two['project_id']}/snapshot")
+        assert snap.status_code == 200
+        assert snap.json()["project"]["project_id"] == project_two["project_id"]
+
+
+def test_startup_marks_moved_active_project_unavailable_for_rebind_and_reactivation(tmp_path):
+    settings = Settings(data_directory=tmp_path / "machine", frontend_directory=FRONTEND)
+    root = tmp_path / "original"
+    moved = tmp_path / "moved"
+    with TestClient(create_app(settings), base_url=settings.origin) as browser:
+        pair(browser)
+        project = command(
+            browser,
+            "/api/v1/projects",
+            {"path": str(root), "create": True, "name": "Relocated project"},
+        )
+        project_id = project["project_id"]
+        command(
+            browser,
+            f"/api/v1/projects/{project_id}/activate",
+            {"project_id": project_id, "expected_revision": project["state_revision"]},
+        )
+        initial_binding_revision = active_binding_revision(
+            browser.app.state.services.registry.store
+        )
+
+    root.rename(moved)
+
+    with TestClient(create_app(settings), base_url=settings.origin) as browser:
+        pair(browser)
+        services = browser.app.state.services
+        assert services.registry.active_id() is None
+        listed = browser.get("/api/v1/projects").json()["items"]
+        unavailable = next(row for row in listed if row["project_id"] == project_id)
+        assert unavailable["state"] == "unavailable"
+
+        rebound = command(
+            browser,
+            f"/api/v1/projects/{project_id}/rebind",
+            {
+                "project_id": project_id,
+                "expected_revision": unavailable["state_revision"],
+                "new_path": str(moved),
+            },
+        )
+        assert rebound["state"] == "rebound"
+        after_rebind = services.registry.get(project_id)
+        assert after_rebind["path"] == str(moved)
+        assert after_rebind["state"] == "inactive"
+
+        reactivated = command(
+            browser,
+            f"/api/v1/projects/{project_id}/activate",
+            {"project_id": project_id, "expected_revision": after_rebind["state_revision"]},
+        )
+        assert reactivated["state"] == "awaiting_resume"
+        assert services.registry.active_id() == project_id
+        assert initial_binding_revision is not None
+        assert active_binding_revision(services.registry.store) == initial_binding_revision + 2
+
+
+def test_startup_still_refuses_locked_or_tampered_active_project(tmp_path):
+    settings = Settings(data_directory=tmp_path / "machine")
+    root = tmp_path / "project"
+    with TestClient(create_app(settings), base_url=settings.origin) as browser:
+        pair(browser)
+        project = command(
+            browser,
+            "/api/v1/projects",
+            {"path": str(root), "create": True, "name": "Protected project"},
+        )
+        project_id = project["project_id"]
+        command(
+            browser,
+            f"/api/v1/projects/{project_id}/activate",
+            {"project_id": project_id, "expected_revision": project["state_revision"]},
+        )
+
+    held = Ownership(root / ".proscenium/owner.lock")
+    try:
+        with pytest.raises(DomainError) as conflict:
+            Services.create(settings)
+        assert conflict.value.code == "owner_conflict"
+    finally:
+        held.close()
+
+    # The active binding must remain intact after an ownership refusal.
+    recovered = Services.create(settings)
+    try:
+        assert recovered.registry.active_id() == project_id
+    finally:
+        recovered.close()
+
+    # A symlinked .proscenium runtime directory must still fail with scope_denied.
+    real_runtime = tmp_path / "external-runtime"
+    (root / ".proscenium").rename(real_runtime)
+    (root / ".proscenium").symlink_to(real_runtime)
+    with pytest.raises(DomainError) as denied:
+        Services.create(settings)
+    assert denied.value.code == "scope_denied"
+
+
+def test_shutdown_succeeds_if_active_project_deleted_while_running(tmp_path):
+    settings = Settings(data_directory=tmp_path / "machine", frontend_directory=FRONTEND)
+    root = tmp_path / "vanishing"
+    with TestClient(create_app(settings), base_url=settings.origin) as browser:
+        pair(browser)
+        project = command(
+            browser,
+            "/api/v1/projects",
+            {"path": str(root), "create": True, "name": "Vanishing project"},
+        )
+        project_id = project["project_id"]
+        command(
+            browser,
+            f"/api/v1/projects/{project_id}/activate",
+            {"project_id": project_id, "expected_revision": project["state_revision"]},
+        )
+        shutil.rmtree(root)
+        missing = browser.get(f"/api/v1/projects/{project_id}/snapshot")
+        assert missing.status_code == 422
+        assert missing.json()["error"]["code"] == "source_unavailable"
+
+    with TestClient(create_app(settings), base_url=settings.origin) as browser:
+        pair(browser)
+        services = browser.app.state.services
+        assert services.registry.active_id() is None
+        assert services.registry.get(project_id)["state"] == "unavailable"
+
+
+def test_startup_clears_dangling_active_binding_without_project_record(tmp_path):
+    settings = Settings(data_directory=tmp_path / "machine")
+    initial = Services.create(settings)
+    try:
+        with initial.registry.store.transaction() as tx:
+            tx.put("registry", "active", {"project_id": "project-ghost"})
+    finally:
+        initial.close()
+
+    restarted = Services.create(settings)
+    try:
+        assert restarted.registry.active_id() is None
+        assert active_binding_revision(restarted.registry.store) is None
+    finally:
+        restarted.close()
 
 
 @pytest.mark.parametrize(

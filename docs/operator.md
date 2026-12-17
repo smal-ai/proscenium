@@ -357,6 +357,7 @@ Browser/tunnel disconnection leaves admitted work running.
   project directories. Project backups exclude the Grip store. Adding Grip requires
   no migrations on existing project or registry databases.
 - Each project keeps its application records and retained media under `.proscenium/`.
+- If the previously active project's workspace or `.proscenium/state.sqlite3` is missing or moved on startup, the backend clears the active binding, marks that project record `unavailable` without creating a new database, and continues starting so Studio, project switching, rebind and Grip remain available.
 - Git/Git LFS retain authored source and pinned dependencies. They do not replace backups of annotations, published media or native conversation history.
 - For creative Copilot, restart and unsolicited native aborts restore read models with execution held. Use **Resume** deliberately (`Reconcile only`, `Continue original work` or `Release held queue`) and await `getResumeOperation` completion.
 - Grip fences interrupted work whose outcome is unknown. It does not replay the

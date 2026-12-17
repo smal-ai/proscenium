@@ -821,10 +821,22 @@ class Projects:
                         ):
                             raise DomainError("project_location_conflict", 409)
                         revision = record["state_revision"] + 1
+                        active = tx.get("registry", "active", required=False)
+                        active_id = active.get("project_id") if active else None
+                        state = (
+                            "inactive"
+                            if record["state"] == "unavailable" and active_id != project_id
+                            else record["state"]
+                        )
                         tx.put(
                             "projects",
                             project_id,
-                            {**record, "path": str(root), "state_revision": revision},
+                            {
+                                **record,
+                                "path": str(root),
+                                "state": state,
+                                "state_revision": revision,
+                            },
                             expected_revision=body["expected_revision"],
                             schema="ProjectRecord",
                         )

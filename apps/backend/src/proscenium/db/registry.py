@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,7 +16,8 @@ def active_binding_revision(store: Store | None) -> int | None:
     """Read the generation of the active binding, even when it returns to the same project."""
     if store is not None:
         with store.transaction(write=False) as tx:
-            if tx.get("registry", "active", required=False) is not None:
+            state = tx.get("registry", "active", required=False)
+            if state is not None and state.get("project_id") is not None:
                 return tx.revision("registry", "active")
     return None
 
@@ -126,19 +129,65 @@ class Registry:
         state = rows.get("registry")
         return (state["project_id"] if state else None), rows.get("projects")
 
-    def project_store(self, project_id: str, *, active: bool = True) -> Store:
+    def project_store(self, project_id: str, *, active: bool = True, create: bool = True) -> Store:
         active_id, project = self._project_binding(project_id)
         if active and project_id != active_id:
             raise DomainError("scope_denied", 403)
         if project is None:
             raise DomainError("not_found", 404)
         registered = Path(project["path"])
-        root = registered.resolve(strict=True)
-        if root != registered:
+        try:
+            root = registered.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise DomainError(
+                "source_unavailable", 422, f"Project workspace not found: {registered}"
+            ) from exc
+        except PermissionError as exc:
+            raise DomainError(
+                "scope_denied", 403, f"Permission denied accessing project workspace: {registered}"
+            ) from exc
+        except RuntimeError as exc:
+            if "Symlink loop" in str(exc):
+                raise DomainError(
+                    "scope_denied", 403, f"Symlink loop in project workspace: {registered}"
+                ) from exc
+            raise
+        if root != registered or not root.is_dir():
             raise DomainError("project_location_conflict", 409)
         runtime = root / ".proscenium"
-        if runtime.is_symlink() or (runtime / "state.sqlite3").is_symlink():
-            raise DomainError("scope_denied", 403)
+        state_path = runtime / "state.sqlite3"
+        try:
+            runtime_info = os.lstat(runtime)
+        except FileNotFoundError as exc:
+            if not create:
+                raise DomainError(
+                    "source_unavailable", 422, f"Project runtime directory not found: {runtime}"
+                ) from exc
+            runtime_info = None
+        except PermissionError as exc:
+            raise DomainError("scope_denied", 403) from exc
+        if runtime_info is not None:
+            if stat.S_ISLNK(runtime_info.st_mode):
+                raise DomainError("scope_denied", 403)
+            if not stat.S_ISDIR(runtime_info.st_mode):
+                raise DomainError("project_location_conflict", 409)
+            try:
+                state_info = os.lstat(state_path)
+            except FileNotFoundError as exc:
+                if not create:
+                    raise DomainError(
+                        "source_unavailable",
+                        422,
+                        f"Project runtime database not found: {state_path}",
+                    ) from exc
+                state_info = None
+            except PermissionError as exc:
+                raise DomainError("scope_denied", 403) from exc
+            if state_info is not None:
+                if stat.S_ISLNK(state_info.st_mode):
+                    raise DomainError("scope_denied", 403)
+                if not stat.S_ISREG(state_info.st_mode):
+                    raise DomainError("project_location_conflict", 409)
 
         def guard() -> None:
             # A previously obtained handle may outlive rebind/activation while doing
@@ -186,8 +235,40 @@ class Registry:
         if old and old != project_id:
             self.assert_settled(old)
         with self.store.transaction() as tx:
-            revision = tx.revision("registry", "active") if old else None
+            existing = tx.get("registry", "active", required=False)
+            revision = tx.revision("registry", "active") if existing is not None else None
             tx.put("registry", "active", {"project_id": project_id}, expected_revision=revision)
+
+    def deactivate_unavailable(self, project_id: str) -> dict[str, Any] | None:
+        """Clear an active binding whose workspace cannot be acquired, preserving identity."""
+        with self.store.transaction() as tx:
+            active = tx.get("registry", "active", required=False)
+            if active is None or active.get("project_id") != project_id:
+                return None
+            tx.put(
+                "registry",
+                "active",
+                {"project_id": None},
+                expected_revision=tx.revision("registry", "active"),
+            )
+            record = tx.get("projects", project_id, required=False)
+            if record is None:
+                return None
+            if record["state"] == "unavailable":
+                return record
+            updated = {
+                **record,
+                "state": "unavailable",
+                "state_revision": record["state_revision"] + 1,
+            }
+            tx.put(
+                "projects",
+                project_id,
+                updated,
+                expected_revision=tx.revision("projects", project_id),
+                schema="ProjectRecord",
+            )
+            return updated
 
     def assert_settled(self, project_id: str) -> None:
         with self.project_store(project_id, active=False).transaction(write=False) as tx:

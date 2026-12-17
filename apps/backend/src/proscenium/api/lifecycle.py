@@ -106,9 +106,9 @@ class FeatureLifecycle:
         self._relationship_pending = False
         with registry.store.transaction(write=False) as tx:
             state = tx.get("registry", "active", required=False)
-            if state is None:
+            project_id = state.get("project_id") if state else None
+            if not project_id:
                 return None, False
-            project_id = state["project_id"]
             # Terminal receipt reconciliation may still need to release a claim
             # after a crash between the job commit and release in the registry.
             claims = tx.connection.execute(

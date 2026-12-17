@@ -131,7 +131,7 @@ class BackupRegistry(Registry):
 
     project_source: Store | None = None
 
-    def project_store(self, project_id: str, *, active: bool = True) -> Store:
+    def project_store(self, project_id: str, *, active: bool = True, create: bool = True) -> Store:
         if self.project_source is None or self.project_source.project_id != project_id:
             raise RecoveryError("backup_project_identity_mismatch")
         if active and self.active_id() != project_id:
