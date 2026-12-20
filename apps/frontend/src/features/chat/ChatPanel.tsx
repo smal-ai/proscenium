@@ -17,7 +17,7 @@ import { canNavigateHistory, promptHistory, stepHistory, type HistoryCursor } fr
 import { agentsForTurn, busyAgent, nativeAgents, type NativeSpecialist } from "./agents";
 import { SendControl } from "./SendControl";
 import { canAttributeRetainedOutputToRequest, isRenderPassStreamArtifact, OutputCards } from "./OutputCards";
-import { draftBlocksSend, handleSubmitEnter, steerWorkId, stopWorkId, type ComposerPanelMode } from "./controls";
+import { draftBlocksSend, handleSubmitEnter, steerWorkId, stopWorkId, UPLOAD_IMAGE_ACCEPT, uploadImageBlob, type ComposerPanelMode } from "./controls";
 import "./chat.css";
 
 export { AssistantStatus } from "./AssistantStatus";
@@ -241,7 +241,7 @@ export function ChatPanel({ visible = true, api, projectId, snapshot, requests, 
   async function upload(value: Upload) {
     setUploads(old => old.map(u => u.uploadId === value.uploadId ? { ...u, busy: true, error: "" } : u));
     try {
-      const artifact = await api.call("uploadImage", { path: { project_id: projectId, upload_id: value.uploadId }, body: value.file, idempotencyKey: value.uploadId });
+      const artifact = await api.call("uploadImage", { path: { project_id: projectId, upload_id: value.uploadId }, body: uploadImageBlob(value.file), idempotencyKey: value.uploadId });
       if (artifact.state !== "ready" || artifact.kind !== "image") throw new Error("Image is not ready for context capture.");
       setUploads(old => old.filter(u => u.uploadId !== value.uploadId));
       setAttachments(old => { const next = [...old, { artifact_id: artifact.artifact_id, role: "reference" as const }]; writePrivate(`attachments.${projectId}`, next); return next; });
@@ -393,7 +393,7 @@ export function ChatPanel({ visible = true, api, projectId, snapshot, requests, 
       </div>
       {mode === "steer" && <label className="steer-target">Active work target<select aria-label="Steer active work target" value={targetWork} onChange={e => setTargetWork(e.target.value)}><option value="">Select active work explicitly</option>{canSteerWorkId && <option value={canSteerWorkId}>{canSteerWorkId} · {work?.state}</option>}{targetWork && targetWork !== canSteerWorkId && <option value={targetWork}>{targetWork} · unavailable</option>}</select><small>Steer corrects active work. It does not undo completed actions.</small></label>}
       {mode === "steer" && (!canSteerWorkId || targetWork !== canSteerWorkId) && <div className="steer-unavailable" role="status"><p>{!canSteerWorkId ? `Steer is unavailable because work is ${work?.state.replaceAll("_", " ") ?? "not active"}${snapshot?.execution?.fenced ? " or execution is paused" : ""}. Your draft and mode are retained.` : "Select the eligible work explicitly before sending Steer."}</p><button onClick={() => setMode("queue")}>Switch to Queue</button></div>}
-      <div className="composer-actions"><label className="attach-button" title="Attach PNG, JPEG or WebP"><Paperclip size={15} /><span className="sr-only">Attach images</span><input aria-label="Attach images" type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={e => { const next = [...(e.target.files ?? [])].map(file => ({ uploadId: id(), name: file.name, file, artifact: null, busy: true, error: "" })); setUploads(old => [...old, ...next]); next.forEach(u => void upload(u)); e.target.value = ""; }} /></label>
+      <div className="composer-actions"><label className="attach-button" title="Attach PNG, JPEG, WebP or HEIC"><Paperclip size={15} /><span className="sr-only">Attach images</span><input aria-label="Attach images" type="file" accept={UPLOAD_IMAGE_ACCEPT} multiple onChange={e => { const next = [...(e.target.files ?? [])].map(file => ({ uploadId: id(), name: file.name, file, artifact: null, busy: true, error: "" })); setUploads(old => [...old, ...next]); next.forEach(u => void upload(u)); e.target.value = ""; }} /></label>
         <button className="stop" disabled={!canStopWorkId || uncertainStop || composer.stopping || !!composer.pendingStop || work?.state === "stop_requested"} onClick={() => { if (canStopWorkId && stopWorkId(snapshotRef.current) === canStopWorkId) void composer.stop(canStopWorkId); }}><Square size={11} fill="currentColor" />{composer.stopping || work?.state === "stop_requested" ? "Stop requested" : "Stop"}</button>
         <SendControl mode={mode} onMode={setMode} disabled={sendBlocked || preparing || pendingExisting || !validSteerTarget} onSend={() => void send()} />
       </div>

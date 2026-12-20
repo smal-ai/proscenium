@@ -19,7 +19,7 @@ import { compareConversationEntries, Conversation, reuseOutputIds } from "./Conv
 import { ActivityEntry } from "./ActivityEntry";
 import { isRenderPassStreamArtifact, OutputCards } from "./OutputCards";
 import { awaitResume, canStartFreshSession, defaultResumeMode, executeResumeCommand, heldRequestIds, isIdleAutoReleaseReady, isNativeSessionMissing, resumableWork, resumeCommand, ResumeConfirmationError } from "./resume";
-import { draftBlocksSend, handleSubmitEnter, isSubmitEnter, steerWorkId, stopWorkId } from "./controls";
+import { draftBlocksSend, handleSubmitEnter, isSubmitEnter, steerWorkId, stopWorkId, UPLOAD_IMAGE_ACCEPT, uploadImageBlob } from "./controls";
 import { SendControl } from "./SendControl";
 import { ChatPanel, shouldShowPendingRequestCard, shouldShowPendingStopCard, shouldShowQueueHold, shouldShowResumeCard, type ChatPanelProps } from "./ChatPanel";
 import { isUnfinishedJob, JobList, jobsBadgeState, jobsForTurn } from "./ComposerPanel";
@@ -66,6 +66,29 @@ test("an unresolved upload blocks Send from the message and Target panels even a
   }
   assert.equal(draftBlocksSend("jobs", draft, []), true);
   assert.equal(draftBlocksSend("agents", draft, []), true);
+});
+
+test("HEIC and HEIF uploads infer missing or generic MIME types without overriding explicit types", async () => {
+  const payload = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]);
+  const heicBlank = uploadImageBlob(new File([payload], "IMG_001.HEIC", { type: "" }));
+  assert.equal(heicBlank.type, "image/heic");
+  assert.deepEqual(new Uint8Array(await heicBlank.arrayBuffer()), payload);
+
+  const heifOctet = uploadImageBlob(new File([payload], "photo.heif", { type: "application/octet-stream" }));
+  assert.equal(heifOctet.type, "image/heif");
+
+  const explicitHeic = new File([payload], "photo.bin", { type: "image/heic" });
+  assert.equal(uploadImageBlob(explicitHeic), explicitHeic);
+
+  const wrongExplicit = new File([payload], "spoof.heic", { type: "image/gif" });
+  assert.equal(uploadImageBlob(wrongExplicit), wrongExplicit);
+
+  const unknownBlank = new File([payload], "notes.txt", { type: "" });
+  assert.equal(uploadImageBlob(unknownBlank), unknownBlank);
+
+  const markup = chatMarkup([]);
+  assert.match(markup, new RegExp(`accept="${UPLOAD_IMAGE_ACCEPT.replaceAll(".", "\\.")}"`));
+  assert.match(markup, /Attach PNG, JPEG, WebP or HEIC/);
 });
 
 test("submit Enter accepts plain and legacy shortcuts but leaves multiline editing and IME alone", () => {

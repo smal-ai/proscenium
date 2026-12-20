@@ -17,10 +17,11 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
+import pillow_heif
 import pytest
 from copilot import CopilotClient
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, ImageCms
 from proscenium.api.errors import DomainError
 from proscenium.app import create_app
 from proscenium.auth import Caller
@@ -1612,6 +1613,235 @@ def test_startup_clears_dangling_active_binding_without_project_record(tmp_path)
         assert active_binding_revision(restarted.registry.store) is None
     finally:
         restarted.close()
+
+
+def _heif_bytes(
+    image: Image.Image,
+    *,
+    exif: bytes | None = None,
+    icc_profile: bytes | None = None,
+    append_images: list[Image.Image] | None = None,
+) -> bytes:
+    output = io.BytesIO()
+    options: dict[str, object] = {"format": "HEIF"}
+    if exif is not None:
+        options["exif"] = exif
+    if icc_profile is not None:
+        options["icc_profile"] = icc_profile
+    if append_images:
+        options["save_all"] = True
+        options["append_images"] = append_images
+    image.save(output, **options)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("content_type", ["image/heic", "image/heif"])
+def test_heic_and_heif_uploads_normalise_to_png_with_provenance(tmp_path, content_type):
+    settings = Settings(data_directory=tmp_path / "machine", frontend_directory=FRONTEND)
+    exif = Image.Exif()
+    exif[274] = 6  # Rotate 90 CW: 40x20 input becomes 20x40 upright.
+    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    raw_heic = _heif_bytes(
+        Image.new("RGBA", (40, 20), (30, 140, 210, 180)),
+        exif=exif.tobytes(),
+        icc_profile=icc,
+    )
+    upload_id = f"upload-{content_type.replace('/', '-')}"
+
+    with TestClient(create_app(settings), base_url=settings.origin) as browser:
+        pair(browser)
+        project = command(
+            browser,
+            "/api/v1/projects",
+            {"path": str(tmp_path / "project"), "create": True, "name": "HEIC project"},
+        )
+        project_id = project["project_id"]
+        prefix = f"/api/v1/projects/{project_id}"
+        command(
+            browser,
+            prefix + "/activate",
+            {"project_id": project_id, "expected_revision": project["state_revision"]},
+        )
+
+        created = browser.put(
+            f"{prefix}/uploads/{upload_id}",
+            content=raw_heic,
+            headers={"Content-Type": content_type, "Idempotency-Key": upload_id},
+        )
+        assert created.status_code == 201
+        artifact = created.json()
+        assert artifact["artifact_id"] == upload_id
+        assert artifact["media_type"] == "image/png"
+        assert artifact["dimensions"] == {"width": 20, "height": 40}
+        original_id = "original-" + hashlib.sha256(upload_id.encode()).hexdigest()
+        assert [t["kind"] for t in artifact["derived_from"]] == ["orientation", "encode", "encode"]
+        assert artifact["derived_from"][0]["parameters"] == {"exif_orientation": 6}
+        assert artifact["derived_from"][1]["parameters"] == {"colour_space": "sRGB"}
+        assert artifact["derived_from"][2]["parameters"] == {
+            "source_media_type": content_type,
+            "output_media_type": "image/png",
+            "decoder": "pillow-heif",
+        }
+        assert all(t["input_artifact_ids"] == [original_id] for t in artifact["derived_from"])
+
+        # Replaying the exact same upload is idempotent and returns 200.
+        replayed = browser.put(
+            f"{prefix}/uploads/{upload_id}",
+            content=raw_heic,
+            headers={"Content-Type": content_type, "Idempotency-Key": upload_id},
+        )
+        assert replayed.status_code == 200
+        assert replayed.json() == artifact
+
+        # Served content is a valid upright RGBA PNG readable by browsers, VLM and providers.
+        served = browser.get(f"{prefix}/artifacts/{upload_id}/content")
+        assert served.status_code == 200
+        assert served.headers["content-type"] == "image/png"
+        decoded = Image.open(io.BytesIO(served.content))
+        assert decoded.format == "PNG"
+        assert decoded.mode == "RGBA"
+        assert decoded.size == (20, 40)
+
+        # Original HEIC/HEIF bytes are preserved intact for provenance.
+        original_meta = browser.get(f"{prefix}/artifacts/{original_id}")
+        assert original_meta.status_code == 200
+        assert original_meta.json()["media_type"] == content_type
+        assert original_meta.json()["sha256"] == hashlib.sha256(raw_heic).hexdigest()
+        original_content = browser.get(f"{prefix}/artifacts/{original_id}/content")
+        assert original_content.status_code == 200
+        assert original_content.content == raw_heic
+
+        # Downstream provider image normalisation accepts the uploaded artefact directly.
+        providers = browser.app.state.services.extension("providers")
+        review_artifact, review_png = providers.image_bytes(project_id, upload_id)
+        assert review_artifact["artifact_id"] == upload_id
+        assert Image.open(io.BytesIO(review_png)).format == "PNG"
+
+
+def test_heic_10bit_hdr_and_webp_size_fallback(tmp_path):
+    # 10-bit HDR HEIC decodes cleanly to 8-bit PNG.
+    heif_hdr = pillow_heif.from_bytes(mode="RGB;16", size=(32, 24), data=bytes(32 * 24 * 6))
+    hdr_buf = io.BytesIO()
+    heif_hdr.save(hdr_buf)
+    hdr_bytes = hdr_buf.getvalue()
+
+    # Build a noisy image whose HEIC and WebP fit under a tight byte cap while lossless PNG exceeds it.
+    rng = os.urandom(512 * 512 * 3)
+    noisy = Image.frombytes("RGB", (512, 512), rng)
+    noisy_heic = _heif_bytes(noisy)
+    png_buf = io.BytesIO()
+    noisy.save(png_buf, format="PNG")
+    webp_buf = io.BytesIO()
+    noisy.save(webp_buf, format="WEBP", quality=92)
+    largest_compact = max(len(noisy_heic), len(webp_buf.getvalue()))
+    assert largest_compact < len(png_buf.getvalue())
+    cap = (largest_compact + len(png_buf.getvalue())) // 2
+
+    settings = Settings(
+        data_directory=tmp_path / "machine",
+        frontend_directory=FRONTEND,
+        upload_max_bytes=cap,
+    )
+    with TestClient(create_app(settings), base_url=settings.origin) as browser:
+        pair(browser)
+        project = command(
+            browser,
+            "/api/v1/projects",
+            {"path": str(tmp_path / "project"), "create": True, "name": "HEIC HDR and cap"},
+        )
+        project_id = project["project_id"]
+        prefix = f"/api/v1/projects/{project_id}"
+        command(
+            browser,
+            prefix + "/activate",
+            {"project_id": project_id, "expected_revision": project["state_revision"]},
+        )
+
+        hdr_reply = browser.put(
+            f"{prefix}/uploads/hdr-photo",
+            content=hdr_bytes,
+            headers={"Content-Type": "image/heic", "Idempotency-Key": "hdr-photo"},
+        )
+        assert hdr_reply.status_code == 201
+        assert hdr_reply.json()["media_type"] == "image/png"
+        assert hdr_reply.json()["dimensions"] == {"width": 32, "height": 24}
+
+        capped_reply = browser.put(
+            f"{prefix}/uploads/capped-photo",
+            content=noisy_heic,
+            headers={"Content-Type": "image/heic", "Idempotency-Key": "capped-photo"},
+        )
+        assert capped_reply.status_code == 201
+        capped = capped_reply.json()
+        assert capped["media_type"] == "image/webp"
+        assert capped["bytes"] <= cap
+        assert capped["derived_from"][-1]["parameters"]["output_media_type"] == "image/webp"
+        served = browser.get(f"{prefix}/artifacts/capped-photo/content")
+        assert served.status_code == 200
+        assert Image.open(io.BytesIO(served.content)).format == "WEBP"
+
+
+def test_heic_upload_rejects_invalid_multiframe_mismatched_oversized_and_direct_promote(tmp_path):
+    settings = Settings(
+        data_directory=tmp_path / "machine",
+        frontend_directory=FRONTEND,
+        upload_max_pixels=1000,
+    )
+    plain_heic = _heif_bytes(Image.new("RGB", (20, 20), "navy"))
+    multi_heic = _heif_bytes(
+        Image.new("RGB", (16, 16), "red"),
+        append_images=[Image.new("RGB", (16, 16), "blue")],
+    )
+    oversized_heic = _heif_bytes(Image.new("RGB", (64, 32), "green"))
+    png_buf = io.BytesIO()
+    Image.new("RGB", (16, 16), "blue").save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+    fake_avif = b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00mif1avif"
+
+    with TestClient(create_app(settings), base_url=settings.origin) as browser:
+        pair(browser)
+        project = command(
+            browser,
+            "/api/v1/projects",
+            {"path": str(tmp_path / "project"), "create": True, "name": "HEIC validation"},
+        )
+        project_id = project["project_id"]
+        prefix = f"/api/v1/projects/{project_id}"
+        command(
+            browser,
+            prefix + "/activate",
+            {"project_id": project_id, "expected_revision": project["state_revision"]},
+        )
+
+        cases = [
+            ("multi", multi_heic, "image/heic", 415, "unsupported_media_type"),
+            ("corrupt", plain_heic[:24], "image/heic", 415, "unsupported_media_type"),
+            ("png-as-heic", png_bytes, "image/heic", 415, "unsupported_media_type"),
+            ("heic-as-png", plain_heic, "image/png", 415, "unsupported_media_type"),
+            ("avif-as-heic", fake_avif, "image/heic", 415, "unsupported_media_type"),
+            ("too-many-px", oversized_heic, "image/heic", 413, "image_dimensions_exceeded"),
+        ]
+        for upload_id, payload, content_type, status, code in cases:
+            reply = browser.put(
+                f"{prefix}/uploads/{upload_id}",
+                content=payload,
+                headers={"Content-Type": content_type, "Idempotency-Key": upload_id},
+            )
+            assert reply.status_code == status, upload_id
+            assert reply.json()["error"]["code"] == code, upload_id
+
+        # Non-upload paths (tools, importer, masks) must still refuse raw HEIC promotion.
+        artifacts = browser.app.state.services.extension("artifacts")
+        with pytest.raises(DomainError) as refused:
+            artifacts.promote(
+                project_id,
+                "direct-heic",
+                plain_heic,
+                kind="image",
+                purpose="concept",
+                media_type="image/heic",
+            )
+        assert refused.value.code == "unsupported_media_type"
 
 
 @pytest.mark.parametrize(

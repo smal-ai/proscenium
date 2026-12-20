@@ -2,6 +2,27 @@ import type { ProjectSnapshot } from "../../api";
 
 export type ComposerPanelMode = "message" | "target" | "jobs" | "agents";
 
+export const UPLOAD_IMAGE_ACCEPT =
+  "image/png,image/jpeg,image/webp,image/heic,image/heif,.heic,.heif";
+
+const EXTENSION_MEDIA_TYPES: ReadonlyArray<readonly [string, string]> = [
+  [".heic", "image/heic"],
+  [".heif", "image/heif"],
+  [".png", "image/png"],
+  [".jpg", "image/jpeg"],
+  [".jpeg", "image/jpeg"],
+  [".webp", "image/webp"],
+];
+
+/** Fill in a missing or generic browser MIME type from the filename without overriding an explicit type. */
+export function uploadImageBlob(file: File): Blob {
+  const declared = file.type.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (declared && declared !== "application/octet-stream") return file;
+  const name = file.name.trim().toLowerCase();
+  const match = EXTENSION_MEDIA_TYPES.find(([extension]) => name.endsWith(extension));
+  return match ? file.slice(0, file.size, match[1]) : file;
+}
+
 export function draftBlocksSend(panel: ComposerPanelMode, draft: string, uploads: readonly { busy: boolean }[]): boolean {
   // A failed upload remains unresolved until it succeeds on retry or is removed.
   return (panel !== "message" && panel !== "target") || !draft.trim() || uploads.length > 0;
