@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pillow_heif
 from PIL import Image, ImageCms, ImageOps, UnidentifiedImageError
 
 from proscenium.api.errors import DomainError
@@ -26,6 +27,8 @@ from proscenium.sources.common import (
     sha,
 )
 
+pillow_heif.register_heif_opener(thumbnails=False, depth_images=False, aux_images=False)
+
 AUDIO_MEDIA_TYPES = frozenset(AUDIO_DEMUXERS)
 AUDIO_METADATA = frozenset({"duration_seconds", "sample_rate_hz", "channels"})
 VIDEO_METADATA = frozenset(
@@ -33,6 +36,8 @@ VIDEO_METADATA = frozenset(
 )
 
 TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
+HEIF_MEDIA_TYPES = frozenset({"image/heic", "image/heif"})
+WEBP_MAX_DIMENSION = 16383
 
 
 @dataclass(frozen=True)
@@ -128,10 +133,13 @@ class Artifacts:
             raise DomainError("hash_mismatch", 422)
         return artifact, data
 
-    def decode(self, data: bytes, media_type: str, *, mask: bool = False) -> Image.Image:
+    def decode(
+        self, data: bytes, media_type: str, *, mask: bool = False, allow_heif: bool = False
+    ) -> Image.Image:
         if len(data) > self.limits.bytes:
             raise DomainError("upload_too_large", 413)
-        if media_type not in TYPES.values():
+        allowed = set(TYPES.values()) | (HEIF_MEDIA_TYPES if allow_heif and not mask else set())
+        if media_type not in allowed:
             raise DomainError("unsupported_media_type", 415)
         try:
             with warnings.catch_warnings():
@@ -139,12 +147,20 @@ class Artifacts:
                 image = Image.open(io.BytesIO(data))
                 if image.width * image.height > self.limits.pixels:
                     raise DomainError("image_dimensions_exceeded", 413)
-                if TYPES.get(str(image.format)) != media_type or getattr(image, "n_frames", 1) != 1:
+                image_format = str(image.format)
+                matched = (
+                    media_type in HEIF_MEDIA_TYPES
+                    if allow_heif and not mask and image_format == "HEIF"
+                    else TYPES.get(image_format) == media_type
+                )
+                if not matched or getattr(image, "n_frames", 1) != 1:
                     raise DomainError("unsupported_media_type", 415)
                 image.load()
+                if image.width * image.height > self.limits.pixels:
+                    raise DomainError("image_dimensions_exceeded", 413)
         except (Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
             raise DomainError("image_dimensions_exceeded", 413) from exc
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
+        except (UnidentifiedImageError, OSError, ValueError, EOFError, RuntimeError) as exc:
             raise DomainError("unsupported_media_type", 415) from exc
         if mask and (
             image.format != "PNG"
@@ -173,6 +189,7 @@ class Artifacts:
         media_type: str,
         derived_from: list[dict[str, Any]] | None = None,
         metadata: dict[str, Any] | None = None,
+        allow_heif: bool = False,
     ) -> dict[str, Any]:
         metadata = dict(metadata or {})
         if kind == "audio":
@@ -204,7 +221,7 @@ class Artifacts:
                 raise DomainError("scope_denied", 403)
         dimensions = None
         if kind in {"image", "mask"}:
-            image = self.decode(data, media_type, mask=kind == "mask")
+            image = self.decode(data, media_type, mask=kind == "mask", allow_heif=allow_heif)
             dimensions = dict(width=image.width, height=image.height)
         result: dict[str, Any] = dict(
             schema_version="1.0",
@@ -255,16 +272,20 @@ class Artifacts:
             previous = replay(tx, "artifacts.upload", upload_id, immutable)
         if previous:
             return previous, True
-        image = self.decode(data, media_type)
+        source_is_heif = media_type in HEIF_MEDIA_TYPES
+        image = self.decode(data, media_type, allow_heif=True)
         original_id = "original-" + sha(upload_id.encode())
         transformations = []
         displayed = ImageOps.exif_transpose(image)
-        if image.getexif().get(274, 1) != 1:
+        orientation = image.info.get("original_orientation")
+        if orientation is None:
+            orientation = image.getexif().get(274, 1)
+        if orientation != 1:
             transformations.append(
                 dict(
                     kind="orientation",
                     input_artifact_ids=[original_id],
-                    parameters={"exif_orientation": image.getexif()[274]},
+                    parameters={"exif_orientation": orientation},
                 )
             )
         if image.info.get("icc_profile"):
@@ -297,12 +318,12 @@ class Artifacts:
                     parameters={
                         "source_mode": source_mode,
                         "output_mode": "RGB",
-                        "decoder": "Pillow",
+                        "decoder": "pillow-heif" if source_is_heif else "Pillow",
                     },
                 )
             )
         original = None
-        if transformations:
+        if transformations or source_is_heif:
             original = self.promote(
                 project_id,
                 original_id,
@@ -310,11 +331,32 @@ class Artifacts:
                 kind="image",
                 purpose="reference",
                 media_type=media_type,
+                allow_heif=source_is_heif,
             )
             output = io.BytesIO()
             displayed.info.clear()
             displayed.save(output, format="PNG")
-            data, media_type = output.getvalue(), "image/png"
+            encoded, target_type = output.getvalue(), "image/png"
+            if (
+                len(encoded) > self.limits.bytes
+                and max(displayed.width, displayed.height) <= WEBP_MAX_DIMENSION
+            ):
+                webp = io.BytesIO()
+                displayed.save(webp, format="WEBP", quality=92)
+                encoded, target_type = webp.getvalue(), "image/webp"
+            if source_is_heif or target_type != "image/png":
+                transformations.append(
+                    dict(
+                        kind="encode",
+                        input_artifact_ids=[original_id],
+                        parameters={
+                            "source_media_type": media_type,
+                            "output_media_type": target_type,
+                            "decoder": "pillow-heif" if source_is_heif else "Pillow",
+                        },
+                    )
+                )
+            data, media_type = encoded, target_type
         artifact = self.promote(
             project_id,
             upload_id,

@@ -178,6 +178,12 @@ same-ID capture receipts. Consumers must accept historical records without them.
   or cause asset bytes to be loaded. A `planned_asset` relationship links the
   exact shot and its owning board version to the pinned asset version. It records
   intent, not scene binding, source inclusion or owner selection.
+- `uploadImage` also accepts `image/heic` and `image/heif` still images. The backend
+  retains the original HEIC/HEIF upload under `original-<sha256(upload_id)>` for
+  provenance and normalises the served `upload_id` artefact to sRGB `image/png` (or
+  `image/webp` if the lossless PNG exceeds the upload byte limit), recording the
+  orientation, colour-space and encode transformations in `derived_from`. Tool
+  artefact registration and offline import remain limited to PNG, JPEG and WebP.
 
 JSON HTTP bodies and successful JSON responses reference named normative definitions.
 Query parameters use explicit string/integer schemas, with string enums preserved in
